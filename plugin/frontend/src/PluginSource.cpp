@@ -112,8 +112,7 @@ void PluginSource::refreshConnections() {
 
 	for (obs_source_t *const obsSource : sources) {
 		PluginSource *const source = fromSource(obsSource);
-		if (source && source->m_activated && source->m_protocol != StreamProtocol::Pull &&
-		    !s_shutdownPrepared.load()) {
+		if (source && source->m_protocol != StreamProtocol::Pull && !s_shutdownPrepared.load()) {
 			source->stopReceiver();
 			source->startReceiver();
 		}
@@ -152,8 +151,33 @@ PluginSource::PluginSource(obs_data_t *settings, obs_source_t *source) : m_sourc
 		obs_data_set_string(settings, "StreamUrl", "");
 	}
 
-	std::lock_guard<std::mutex> lock(s_instancesMutex);
-	s_instances.insert(this);
+	{
+		std::lock_guard<std::mutex> lock(s_instancesMutex);
+		s_instances.insert(this);
+	}
+
+	if (!s_shutdownPrepared.load()) {
+		if (QObject *const app = QCoreApplication::instance()) {
+			obs_weak_source_t *const weakSource = obs_source_get_weak_source(m_source);
+			QMetaObject::invokeMethod(
+				app,
+				[weakSource]() {
+					obs_source_t *const obsSource = obs_weak_source_get_source(weakSource);
+					obs_weak_source_release(weakSource);
+					if (!obsSource) {
+						return;
+					}
+
+					PluginSource *const pluginSource = fromSource(obsSource);
+					if (pluginSource && !pluginSource->m_running && !s_shutdownPrepared.load()) {
+						pluginSource->startReceiver();
+					}
+
+					obs_source_release(obsSource);
+				},
+				Qt::QueuedConnection);
+		}
+	}
 }
 
 PluginSource::~PluginSource() {
@@ -349,7 +373,7 @@ bool PluginSource::onOpenConnectionSettingsClicked(obs_properties_t *, obs_prope
 
 bool PluginSource::onRetryConnectionClicked(obs_properties_t *, obs_property_t *, void *data) {
 	PluginSource *const source = static_cast<PluginSource *>(data);
-	if (source->m_activated && !source->m_running) {
+	if (!source->m_running && !s_shutdownPrepared.load()) {
 		source->startReceiver();
 	}
 
@@ -837,7 +861,7 @@ obs_properties_t *PluginSource::OnGetProperties(void *data) {
 		obs_property_text_set_info_type(error, OBS_TEXT_INFO_ERROR);
 		obs_properties_add_button2(props, "ConnectionSettings", "Open Connection Settings",
 					   &PluginSource::onOpenConnectionSettingsClicked, source);
-		if (source->m_activated && !source->m_running) {
+		if (!source->m_running && !s_shutdownPrepared.load()) {
 			obs_properties_add_button2(props, "RetryConnection", "Retry Connection",
 						   &PluginSource::onRetryConnectionClicked, source);
 		}
@@ -940,25 +964,17 @@ void PluginSource::OnUpdate(void *data, obs_data_t *settings) {
 	obs_log(LOG_INFO, "Source protocol setting: '%s' (%d)", magic_enum::enum_name(source->m_protocol).data(),
 		static_cast<int>(source->m_protocol));
 
-	if (source->m_activated) {
+	if (!s_shutdownPrepared.load()) {
 		source->startReceiver();
 	}
 }
 
 void PluginSource::OnActivate(void *data) {
 	PluginSource *source = static_cast<PluginSource *>(data);
-	if (source->m_activated) {
-		return;
-	}
-
 	source->m_activated = true;
-	obs_log(LOG_INFO, "Activating source '%s' with protocol %s", source->m_streamId.c_str(),
-		magic_enum::enum_name(source->m_protocol).data());
-	source->startReceiver();
 }
 
 void PluginSource::OnDeactivate(void *data) {
 	PluginSource *source = static_cast<PluginSource *>(data);
 	source->m_activated = false;
-	source->stopReceiver();
 }

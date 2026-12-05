@@ -1,6 +1,8 @@
 #pragma once
 
+#include <QComboBox>
 #include <QLabel>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QSpinBox>
 #include <QTabWidget>
@@ -10,6 +12,7 @@
 #include <obs-frontend-api.h>
 #include <SourcePartitionSelector.h>
 #include <PartitionSettingsWidget.h>
+#include <cstdint>
 
 class PluginSettingsWindow : public QWidget {
 	Q_OBJECT
@@ -28,6 +31,13 @@ public:
 
 	PluginSettingsWindow &operator=(const PluginSettingsWindow &&) = delete;
 
+	void prepareForShutdown();
+	void setSceneSwitcherEnabled(bool enabled);
+	[[nodiscard]] bool isSceneSwitcherEnabled() const;
+
+signals:
+	void sceneSwitcherEnabledChanged(bool enabled);
+
 protected:
 	void hideEvent(QHideEvent *event) override;
 
@@ -39,6 +49,7 @@ private slots:
 	void onPartitionRemoveRequested(int partition);
 	void onMaxBitrateChanged(int maxBitrate);
 	void syncPartitionSceneNames();
+	void evaluateSceneSwitcher();
 
 private:
 	static void onFrontendEvent(obs_frontend_event event, void *data);
@@ -48,9 +59,14 @@ private:
 	void loadSceneSwitcherSettings();
 	void scheduleSaveSceneSwitcherSettings();
 	void saveSceneSwitcherSettings();
+	void refreshQuickIrlSources();
+	void updateSceneSwitcherToggleButton() const;
 	void refreshIcons() const;
 
 	QTabWidget *m_tabs{nullptr};
+	QPushButton *m_sceneSwitcherEnabledButton{nullptr};
+	QComboBox *m_sourceComboBox{nullptr};
+	QLabel *m_currentBitrateLabel{nullptr};
 	QLabel *m_hintLabel{nullptr};
 	QLabel *m_partitionsIconLabel{nullptr};
 	QLabel *m_partitionsHeaderLabel{nullptr};
@@ -66,10 +82,15 @@ private:
 	QVBoxLayout *m_mainLayout;
 	QTimer *m_refreshSourcesTimer;
 	QTimer *m_sceneSwitcherSaveTimer;
+	QTimer *m_sceneSwitcherTimer;
 	QString m_savedConnectionMethod;
 	QString m_savedRelayUrl;
 	QString m_savedRelayApiKey;
+	QString m_selectedSourceName;
+	uint64_t m_sourceEditSignalKey{0};
 	int m_focusedPartitionSettings = -1;
+	bool m_sceneSwitcherEnabled = false;
 	bool m_ignoreHoverFocus = false;
 	bool m_loadingSceneSwitcherSettings = false;
+	bool m_shutdownPrepared = false;
 };

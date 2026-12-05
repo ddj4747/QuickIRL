@@ -9,6 +9,7 @@
 #include <QMainWindow>
 #include <QItemSelectionModel>
 #include <QPainter>
+#include <QSignalBlocker>
 #include <QStyledItemDelegate>
 #include <QStyle>
 #include <util/config-file.h>
@@ -126,6 +127,29 @@ PluginDock::PluginDock(QWidget *parent)
 	m_webPanelSettingsAction = m_toolbar->addAction(obs_helpers::getIconFromPath(WEB_PANEL_ICON_PATH), "Web Panel",
 							this, &PluginDock::onWebPanelClicked);
 
+	auto *spacer = new QWidget(m_toolbar);
+	spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	m_toolbar->addWidget(spacer);
+
+	m_sceneSwitcherButton = new QPushButton(m_toolbar);
+	m_sceneSwitcherButton->setObjectName(QStringLiteral("sceneSwitcherToggleButton"));
+	m_sceneSwitcherButton->setCheckable(true);
+	m_sceneSwitcherButton->setFlat(true);
+	m_sceneSwitcherButton->setIconSize(QSize(14, 14));
+	m_sceneSwitcherButton->setIcon(streamStatusIcon(false));
+	m_sceneSwitcherButton->setText(QStringLiteral("Disabled"));
+	m_sceneSwitcherButton->setToolTip(QStringLiteral("Scene Switcher: Disabled (click to enable)"));
+	m_toolbar->addWidget(m_sceneSwitcherButton);
+
+	connect(m_sceneSwitcherButton, &QPushButton::toggled, this, [this](const bool checked) {
+		m_sceneSwitcherButton->setIcon(streamStatusIcon(checked));
+		m_sceneSwitcherButton->setText(checked ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
+		m_sceneSwitcherButton->setToolTip(
+			checked ? QStringLiteral("Scene Switcher: Enabled (click to disable)")
+				: QStringLiteral("Scene Switcher: Disabled (click to enable)"));
+		emit sceneSwitcherToggled(checked);
+	});
+
 	m_moveDownSourceAction->setEnabled(false);
 	m_moveUpSourceAction->setEnabled(false);
 
@@ -161,7 +185,13 @@ PluginDock::PluginDock(QWidget *parent)
 			      "  border-radius: 4px;"
 			      "}"
 			      "#%1 QListWidget { background: transparent; }"
-			      "#sourcesToolbar { background: transparent; border: none; }")
+			      "#sourcesToolbar { background: transparent; border: none; }"
+			      "#sceneSwitcherToggleButton {"
+			      "  padding: 2px 8px;"
+			      "  margin-right: 4px;"
+			      "  min-height: 22px;"
+			      "  max-height: 24px;"
+			      "}")
 			      .arg(PLUGIN_DOCK_ID.c_str()));
 
 	if (m_obsDockRegistered = obs_frontend_add_dock_by_id(PLUGIN_DOCK_ID.c_str(), PLUGIN_DISPLAY_NAME, this);
@@ -374,6 +404,22 @@ void PluginDock::updateActionIcons() const {
 	m_moveUpSourceAction->setIcon(obs_helpers::getIconFromPath(ARROW_UP_ICON_PATH));
 	m_moveDownSourceAction->setIcon(obs_helpers::getIconFromPath(ARROW_DOWN_ICON_PATH));
 	m_webPanelSettingsAction->setIcon(obs_helpers::getIconFromPath(WEB_PANEL_ICON_PATH));
+	if (m_sceneSwitcherButton) {
+		m_sceneSwitcherButton->setIcon(streamStatusIcon(m_sceneSwitcherButton->isChecked()));
+	}
+}
+
+void PluginDock::setSceneSwitcherEnabled(const bool enabled) {
+	if (!m_sceneSwitcherButton) {
+		return;
+	}
+
+	const QSignalBlocker blocker(m_sceneSwitcherButton);
+	m_sceneSwitcherButton->setChecked(enabled);
+	m_sceneSwitcherButton->setIcon(streamStatusIcon(enabled));
+	m_sceneSwitcherButton->setText(enabled ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
+	m_sceneSwitcherButton->setToolTip(enabled ? QStringLiteral("Scene Switcher: Enabled (click to disable)")
+						  : QStringLiteral("Scene Switcher: Disabled (click to enable)"));
 }
 
 void PluginDock::saveSourcesList() {

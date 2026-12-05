@@ -12,9 +12,13 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMetaObject>
+#include <QPushButton>
 #include <QRadioButton>
+#include <QSignalBlocker>
 #include <QTabWidget>
 #include <QTimer>
+#include <obs.h>
 #include <algorithm>
 
 PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
@@ -25,7 +29,8 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	  m_partitionSettingsLayout(new QVBoxLayout(m_partitionScrollContent)),
 	  m_mainLayout(new QVBoxLayout(this)),
 	  m_refreshSourcesTimer(new QTimer(this)),
-	  m_sceneSwitcherSaveTimer(new QTimer(this)) {
+	  m_sceneSwitcherSaveTimer(new QTimer(this)),
+	  m_sceneSwitcherTimer(new QTimer(this)) {
 
 	setWindowTitle(QStringLiteral("%1 Settings").arg(PLUGIN_DISPLAY_NAME));
 
@@ -180,6 +185,35 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	sceneSwitcherLayout->setContentsMargins(10, 10, 10, 10);
 	sceneSwitcherLayout->setSpacing(10);
 
+	QGroupBox *const switcherControlGroup = new QGroupBox(QStringLiteral("Source & Status"), sceneSwitcherTab);
+	QHBoxLayout *const switcherControlLayout = new QHBoxLayout(switcherControlGroup);
+	switcherControlLayout->setContentsMargins(10, 8, 10, 8);
+	switcherControlLayout->setSpacing(8);
+
+	m_sceneSwitcherEnabledButton = new QPushButton(QStringLiteral("Disabled"), switcherControlGroup);
+	m_sceneSwitcherEnabledButton->setCheckable(true);
+	m_sceneSwitcherEnabledButton->setIconSize(QSize(14, 14));
+	m_sceneSwitcherEnabledButton->setMinimumWidth(100);
+	m_sceneSwitcherEnabledButton->setToolTip(QStringLiteral("Enable or disable automatic scene switching"));
+
+	QLabel *const sourceLabel = new QLabel(QStringLiteral("QuickIRL Source:"), switcherControlGroup);
+	m_sourceComboBox = new QComboBox(switcherControlGroup);
+	m_sourceComboBox->setIconSize(QSize(14, 14));
+	m_sourceComboBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	m_sourceComboBox->setMinimumWidth(160);
+	m_sourceComboBox->setPlaceholderText(QStringLiteral("No QuickIRL sources found"));
+
+	m_currentBitrateLabel = new QLabel(QStringLiteral("—"), switcherControlGroup);
+	m_currentBitrateLabel->setMinimumWidth(78);
+	m_currentBitrateLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+	m_currentBitrateLabel->setToolTip(QStringLiteral("Current bitrate of the selected QuickIRL source"));
+
+	switcherControlLayout->addWidget(m_sceneSwitcherEnabledButton);
+	switcherControlLayout->addSpacing(4);
+	switcherControlLayout->addWidget(sourceLabel);
+	switcherControlLayout->addWidget(m_sourceComboBox, 1);
+	switcherControlLayout->addWidget(m_currentBitrateLabel);
+
 	QGroupBox *const rangeGroup = new QGroupBox(QStringLiteral("Bitrate Ranges"), sceneSwitcherTab);
 	QVBoxLayout *const rangeGroupLayout = new QVBoxLayout(rangeGroup);
 	rangeGroupLayout->setContentsMargins(10, 10, 10, 10);
@@ -253,6 +287,7 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	partitionsHeaderLayout->addWidget(m_partitionsHeaderLabel);
 	partitionsHeaderLayout->addStretch(1);
 
+	sceneSwitcherLayout->addWidget(switcherControlGroup);
 	sceneSwitcherLayout->addWidget(rangeGroup);
 	sceneSwitcherLayout->addLayout(partitionsHeaderLayout);
 	sceneSwitcherLayout->addWidget(m_partitionScrollArea, 1);
@@ -270,6 +305,17 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	m_sceneSwitcherSaveTimer->setInterval(200);
 	connect(m_sceneSwitcherSaveTimer, &QTimer::timeout, this, &PluginSettingsWindow::saveSceneSwitcherSettings);
 
+	m_sceneSwitcherTimer->setInterval(500);
+	connect(m_sceneSwitcherTimer, &QTimer::timeout, this, &PluginSettingsWindow::evaluateSceneSwitcher);
+
+	connect(m_sceneSwitcherEnabledButton, &QPushButton::toggled, this,
+		&PluginSettingsWindow::setSceneSwitcherEnabled);
+	connect(m_sourceComboBox, &QComboBox::currentTextChanged, this, [this](const QString &sourceName) {
+		m_selectedSourceName = sourceName;
+		scheduleSaveSceneSwitcherSettings();
+		evaluateSceneSwitcher();
+	});
+
 	connect(m_maxBitrateSpinBox, &QSpinBox::valueChanged, this, &PluginSettingsWindow::onMaxBitrateChanged);
 	connect(m_addSplitButton, &QToolButton::clicked, this, [this]() {
 		const int target = m_focusedPartitionSettings >= 0 ? m_focusedPartitionSettings : 0;
@@ -286,20 +332,84 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 		&PluginSettingsWindow::onPartitionClicked);
 
 	loadSceneSwitcherSettings();
+	refreshQuickIrlSources();
 	onPartitionClicked(0);
 
 	m_sourcePartitionSelector->setMinimumWidth(500);
 	setLayout(m_mainLayout);
 
+	m_sourceEditSignalKey = obs_helpers::connectSourceEditSignals([this](const calldata_t *cd) {
+		const char *prev = cd ? calldata_string(cd, "prev_name") : nullptr;
+		const char *next = cd ? calldata_string(cd, "new_name") : nullptr;
+		const QString previousName = prev ? QString::fromUtf8(prev) : QString();
+		const QString nextName = next ? QString::fromUtf8(next) : QString();
+
+		QMetaObject::invokeMethod(
+			this,
+			[this, previousName, nextName]() {
+				if (m_shutdownPrepared) {
+					return;
+				}
+				if (!previousName.isEmpty() && !nextName.isEmpty() &&
+				    m_selectedSourceName == previousName) {
+					m_selectedSourceName = nextName;
+					scheduleSaveSceneSwitcherSettings();
+				}
+				refreshQuickIrlSources();
+			},
+			Qt::QueuedConnection);
+	});
+
 	obs_frontend_add_event_callback(onFrontendEvent, this);
+	m_sceneSwitcherTimer->start();
 }
 
 PluginSettingsWindow::~PluginSettingsWindow() {
+	prepareForShutdown();
+}
+
+void PluginSettingsWindow::prepareForShutdown() {
+	if (m_shutdownPrepared) {
+		return;
+	}
+	m_shutdownPrepared = true;
+
+	if (m_sceneSwitcherTimer) {
+		m_sceneSwitcherTimer->stop();
+	}
 	if (m_sceneSwitcherSaveTimer && m_sceneSwitcherSaveTimer->isActive()) {
 		m_sceneSwitcherSaveTimer->stop();
 		saveSceneSwitcherSettings();
 	}
+
+	obs_helpers::disconnectSourceEditSignals(m_sourceEditSignalKey);
+	m_sourceEditSignalKey = 0;
 	obs_frontend_remove_event_callback(onFrontendEvent, this);
+}
+
+void PluginSettingsWindow::setSceneSwitcherEnabled(const bool enabled) {
+	const bool changed = (m_sceneSwitcherEnabled != enabled);
+	m_sceneSwitcherEnabled = enabled;
+
+	if (m_sceneSwitcherEnabledButton) {
+		const QSignalBlocker blocker(m_sceneSwitcherEnabledButton);
+		m_sceneSwitcherEnabledButton->setChecked(enabled);
+	}
+	updateSceneSwitcherToggleButton();
+
+	if (changed) {
+		emit sceneSwitcherEnabledChanged(enabled);
+		if (!m_loadingSceneSwitcherSettings) {
+			saveSceneSwitcherSettings();
+		}
+		if (enabled) {
+			evaluateSceneSwitcher();
+		}
+	}
+}
+
+bool PluginSettingsWindow::isSceneSwitcherEnabled() const {
+	return m_sceneSwitcherEnabled;
 }
 
 void PluginSettingsWindow::hideEvent(QHideEvent *event) {
@@ -311,12 +421,30 @@ void PluginSettingsWindow::hideEvent(QHideEvent *event) {
 }
 
 void PluginSettingsWindow::onFrontendEvent(const obs_frontend_event event, void *data) {
-	if (event != OBS_FRONTEND_EVENT_THEME_CHANGED) {
+	auto *window = static_cast<PluginSettingsWindow *>(data);
+	if (event == OBS_FRONTEND_EVENT_THEME_CHANGED) {
+		window->refreshIcons();
+		window->refreshQuickIrlSources();
+	} else if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING ||
+		   event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED) {
+		window->refreshQuickIrlSources();
+	}
+}
+
+void PluginSettingsWindow::updateSceneSwitcherToggleButton() const {
+	if (!m_sceneSwitcherEnabledButton) {
 		return;
 	}
 
-	const auto *window = static_cast<PluginSettingsWindow *>(data);
-	window->refreshIcons();
+	m_sceneSwitcherEnabledButton->setText(m_sceneSwitcherEnabled ? QStringLiteral("Enabled")
+								     : QStringLiteral("Disabled"));
+	if (m_sceneSwitcherEnabled) {
+		m_sceneSwitcherEnabledButton->setIcon(QIcon(QStringLiteral(":/res/images/streaming-active.svg")));
+	} else {
+		m_sceneSwitcherEnabledButton->setIcon(QIcon(
+			obs_frontend_is_theme_dark() ? QStringLiteral("theme:Dark/streaming-inactive.svg")
+						     : QStringLiteral(":/res/images/streaming-inactive.svg")));
+	}
 }
 
 void PluginSettingsWindow::refreshIcons() const {
@@ -324,6 +452,7 @@ void PluginSettingsWindow::refreshIcons() const {
 		m_tabs->setTabIcon(0, obs_helpers::getIconFromPath(QStringLiteral("settings/general.svg")));
 		m_tabs->setTabIcon(1, obs_helpers::getIconFromPath(QStringLiteral("sources/scene.svg")));
 	}
+	updateSceneSwitcherToggleButton();
 	if (m_addSplitButton) {
 		m_addSplitButton->setIcon(obs_helpers::getIconFromPath(QStringLiteral("plus.svg")));
 	}
@@ -341,6 +470,115 @@ void PluginSettingsWindow::refreshIcons() const {
 		hintPalette.setColor(QPalette::WindowText, hintColor);
 		m_hintLabel->setPalette(hintPalette);
 	}
+	if (m_currentBitrateLabel) {
+		QPalette bitratePalette = palette();
+		QColor mutedColor = bitratePalette.color(QPalette::Text);
+		mutedColor.setAlpha(175);
+		bitratePalette.setColor(QPalette::WindowText, mutedColor);
+		m_currentBitrateLabel->setPalette(bitratePalette);
+	}
+}
+
+void PluginSettingsWindow::refreshQuickIrlSources() {
+	if (!m_sourceComboBox) {
+		return;
+	}
+
+	const QString targetSource =
+		!m_selectedSourceName.isEmpty() ? m_selectedSourceName : m_sourceComboBox->currentText();
+	const std::vector<std::string> names = PluginSource::sourceNames();
+
+	{
+		const QSignalBlocker blocker(m_sourceComboBox);
+		m_sourceComboBox->clear();
+
+		for (const std::string &name : names) {
+			const QString qName = QString::fromStdString(name);
+			QIcon icon;
+			if (obs_source_t *const src = obs_get_source_by_name(name.c_str())) {
+				icon = obs_helpers::getIconFromSource(src);
+				obs_source_release(src);
+			}
+			m_sourceComboBox->addItem(icon, qName);
+		}
+
+		const int idx = m_sourceComboBox->findText(targetSource);
+		if (idx >= 0) {
+			m_sourceComboBox->setCurrentIndex(idx);
+		} else if (m_sourceComboBox->count() > 0 && m_selectedSourceName.isEmpty()) {
+			m_sourceComboBox->setCurrentIndex(0);
+		}
+	}
+
+	if (m_selectedSourceName.isEmpty() && !m_sourceComboBox->currentText().isEmpty()) {
+		m_selectedSourceName = m_sourceComboBox->currentText();
+	}
+
+	evaluateSceneSwitcher();
+}
+
+void PluginSettingsWindow::evaluateSceneSwitcher() {
+	if (m_shutdownPrepared) {
+		return;
+	}
+
+	if (m_selectedSourceName.isEmpty()) {
+		if (m_currentBitrateLabel) {
+			m_currentBitrateLabel->setText(QStringLiteral("—"));
+		}
+		return;
+	}
+
+	const std::optional<uint64_t> bitrateBps = PluginSource::bitrateForName(m_selectedSourceName.toStdString());
+	if (!bitrateBps.has_value()) {
+		if (m_currentBitrateLabel) {
+			m_currentBitrateLabel->setText(QStringLiteral("Offline"));
+		}
+		return;
+	}
+
+	const int bitrateKbps = static_cast<int>((*bitrateBps + 500ULL) / 1000ULL);
+	if (m_currentBitrateLabel) {
+		m_currentBitrateLabel->setText(QStringLiteral("%1 kbps").arg(bitrateKbps));
+	}
+
+	if (!m_sceneSwitcherEnabled || m_partitionSettings.isEmpty()) {
+		return;
+	}
+
+	const QList<int> splits = m_sourcePartitionSelector->getHandleValues();
+	int partitionIndex = 0;
+	while (partitionIndex < splits.count() && bitrateKbps >= splits.at(partitionIndex)) {
+		++partitionIndex;
+	}
+
+	if (partitionIndex < 0 || partitionIndex >= m_partitionSettings.count()) {
+		return;
+	}
+
+	const QString targetSceneName = m_partitionSettings.at(partitionIndex)->selectedScene();
+	if (targetSceneName.isEmpty()) {
+		return;
+	}
+
+	if (obs_source_t *const currentScene = obs_frontend_get_current_scene()) {
+		const char *const currentName = obs_source_get_name(currentScene);
+		const bool alreadyActive = currentName && QString::fromUtf8(currentName) == targetSceneName;
+		obs_source_release(currentScene);
+		if (alreadyActive) {
+			return;
+		}
+	}
+
+	obs_source_t *const targetScene = obs_get_source_by_name(targetSceneName.toUtf8().constData());
+	if (!targetScene) {
+		return;
+	}
+
+	if (obs_source_is_scene(targetScene)) {
+		obs_frontend_set_current_scene(targetScene);
+	}
+	obs_source_release(targetScene);
 }
 
 void PluginSettingsWindow::saveConnectionSettings() {
@@ -501,6 +739,14 @@ void PluginSettingsWindow::loadSceneSwitcherSettings() {
 
 	obs_data_t *const settings = PluginFrontend::get()->getSettingsObject();
 
+	obs_data_set_default_bool(settings, "sceneSwitcherEnabled", false);
+	setSceneSwitcherEnabled(obs_data_get_bool(settings, "sceneSwitcherEnabled"));
+
+	const char *const savedSource = obs_data_get_string(settings, "sceneSwitcherSource");
+	if (savedSource && savedSource[0] != '\0') {
+		m_selectedSourceName = QString::fromUtf8(savedSource);
+	}
+
 	QList<int> splits;
 	if (obs_data_array_t *const splitsArray = obs_data_get_array(settings, "sceneSwitcherSplits")) {
 		const size_t count = obs_data_array_count(splitsArray);
@@ -557,6 +803,8 @@ void PluginSettingsWindow::saveSceneSwitcherSettings() {
 	}
 
 	obs_data_t *const settings = PluginFrontend::get()->getSettingsObject();
+	obs_data_set_bool(settings, "sceneSwitcherEnabled", m_sceneSwitcherEnabled);
+	obs_data_set_string(settings, "sceneSwitcherSource", m_selectedSourceName.toUtf8().constData());
 	obs_data_set_int(settings, "sceneSwitcherMaxBitrate", m_sourcePartitionSelector->maxValue());
 
 	obs_data_array_t *const splitsArray = obs_data_array_create();

@@ -54,6 +54,12 @@ PluginFrontend::PluginFrontend(QMainWindow *window) {
 	m_pluginDock = new PluginDock(window);
 	m_pluginSettingsWindow = new PluginSettingsWindow(window);
 	m_pluginWebPanelWindow = new PluginWebPanelWindow(window);
+
+	m_pluginDock->setSceneSwitcherEnabled(m_pluginSettingsWindow->isSceneSwitcherEnabled());
+	QObject::connect(m_pluginDock, &PluginDock::sceneSwitcherToggled, m_pluginSettingsWindow,
+			 &PluginSettingsWindow::setSceneSwitcherEnabled);
+	QObject::connect(m_pluginSettingsWindow, &PluginSettingsWindow::sceneSwitcherEnabledChanged, m_pluginDock,
+			 &PluginDock::setSceneSwitcherEnabled);
 }
 
 PluginFrontend::~PluginFrontend() {
@@ -85,6 +91,7 @@ void PluginFrontend::prepareForShutdown() {
 	m_shutdownPrepared = true;
 
 	if (m_pluginSettingsWindow) {
+		m_pluginSettingsWindow->prepareForShutdown();
 		m_pluginSettingsWindow->hide();
 	}
 

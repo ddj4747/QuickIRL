@@ -2,6 +2,7 @@
 
 #include <QVBoxLayout>
 #include <QToolBar>
+#include <QPushButton>
 #include <QAction>
 #include <QIcon>
 #include <QListWidgetItem>
@@ -34,6 +35,11 @@ public:
 	void prepareForShutdown();
 
 	void updateSourcesList();
+
+	void setSceneSwitcherEnabled(bool enabled);
+
+signals:
+	void sceneSwitcherToggled(bool enabled);
 
 protected:
 	bool event(QEvent *event) override;
@@ -92,4 +98,5 @@ private:
 	QAction *m_moveUpSourceAction{nullptr};
 	QAction *m_moveDownSourceAction{nullptr};
 	QAction *m_webPanelSettingsAction{nullptr};
+	QPushButton *m_sceneSwitcherButton{nullptr};
 };
