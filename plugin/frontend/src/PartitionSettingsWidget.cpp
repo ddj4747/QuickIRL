@@ -106,8 +106,10 @@ PartitionSettingsWidget::PartitionSettingsWidget(QWidget *parent, SourcePartitio
 
 	connect(m_minValue, &QSpinBox::valueChanged, this, &PartitionSettingsWidget::onValueChanged);
 	connect(m_maxValue, &QSpinBox::valueChanged, this, &PartitionSettingsWidget::onValueChanged);
-	connect(m_sceneBox, &QComboBox::currentTextChanged, this,
-		[this](const QString &text) { emit onSceneChanged(m_index, text); });
+	connect(m_sceneBox, &QComboBox::currentTextChanged, this, [this](const QString &text) {
+		m_selectedScene = text;
+		emit onSceneChanged(m_index, text);
+	});
 	connect(m_splitButton, &QToolButton::clicked, this, [this]() { emit onSplitRequested(m_index); });
 	connect(m_removeButton, &QToolButton::clicked, this, [this]() { emit onRemoveRequested(m_index); });
 
@@ -130,9 +132,10 @@ PartitionSettingsWidget::~PartitionSettingsWidget() {
 }
 
 void PartitionSettingsWidget::onFrontendEvent(const obs_frontend_event event, void *data) {
-	const auto *widget = static_cast<PartitionSettingsWidget *>(data);
+	auto *widget = static_cast<PartitionSettingsWidget *>(data);
 
-	if (event == OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED || event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED) {
+	if (event == OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED || event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED ||
+	    event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
 		widget->refreshSceneBox();
 	} else if (event == OBS_FRONTEND_EVENT_THEME_CHANGED) {
 		widget->refreshIcons();
@@ -153,7 +156,7 @@ void PartitionSettingsWidget::refreshIcons() const {
 	m_rangeBadgeLabel->setPalette(badgePalette);
 }
 
-void PartitionSettingsWidget::updateValue(const int max) {
+void PartitionSettingsWidget::updateValue(const int max) const {
 	const QList<int> values = m_selector->getHandleValues();
 	const qsizetype count = values.size();
 
@@ -194,7 +197,19 @@ void PartitionSettingsWidget::setHighlighted(const bool highlighted) {
 	update();
 }
 
+void PartitionSettingsWidget::setSelectedScene(const QString &sceneName) {
+	m_selectedScene = sceneName;
+	const int idx = m_sceneBox->findText(sceneName);
+	if (idx >= 0) {
+		const QSignalBlocker blocker(m_sceneBox);
+		m_sceneBox->setCurrentIndex(idx);
+	}
+}
+
 QString PartitionSettingsWidget::selectedScene() const {
+	if (!m_selectedScene.isEmpty()) {
+		return m_selectedScene;
+	}
 	return m_sceneBox->currentText();
 }
 
@@ -239,8 +254,9 @@ void PartitionSettingsWidget::onValueChanged() const {
 	m_selector->setHandleValue(m_index, m_maxValue->value());
 }
 
-void PartitionSettingsWidget::refreshSceneBox() const {
-	const QString currentScene = m_sceneBox->currentText();
+void PartitionSettingsWidget::refreshSceneBox() {
+	const QString previousText = m_sceneBox->currentText();
+	const QString targetScene = !m_selectedScene.isEmpty() ? m_selectedScene : previousText;
 	const QIcon sceneIcon = obs_helpers::getIconFromPath(QStringLiteral("sources/scene.svg"));
 
 	obs_frontend_source_list sceneList = {};
@@ -258,7 +274,7 @@ void PartitionSettingsWidget::refreshSceneBox() const {
 			}
 		}
 
-		const int currentIndex = m_sceneBox->findText(currentScene);
+		const int currentIndex = m_sceneBox->findText(targetScene);
 		if (currentIndex >= 0) {
 			m_sceneBox->setCurrentIndex(currentIndex);
 		}
@@ -266,7 +282,11 @@ void PartitionSettingsWidget::refreshSceneBox() const {
 
 	obs_frontend_source_list_free(&sceneList);
 
-	if (m_sceneBox->currentText() != currentScene) {
-		emit onSceneChanged(m_index, m_sceneBox->currentText());
+	if (m_selectedScene.isEmpty() && !m_sceneBox->currentText().isEmpty()) {
+		m_selectedScene = m_sceneBox->currentText();
+	}
+
+	if (m_sceneBox->currentText() != previousText) {
+		emit onSceneChanged(m_index, selectedScene());
 	}
 }

@@ -24,7 +24,8 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	  m_partitionScrollContent(new QWidget(this)),
 	  m_partitionSettingsLayout(new QVBoxLayout(m_partitionScrollContent)),
 	  m_mainLayout(new QVBoxLayout(this)),
-	  m_refreshSourcesTimer(new QTimer(this)) {
+	  m_refreshSourcesTimer(new QTimer(this)),
+	  m_sceneSwitcherSaveTimer(new QTimer(this)) {
 
 	setWindowTitle(QStringLiteral("%1 Settings").arg(PLUGIN_DISPLAY_NAME));
 
@@ -265,6 +266,10 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	setMinimumWidth(700);
 	setMinimumHeight(600);
 
+	m_sceneSwitcherSaveTimer->setSingleShot(true);
+	m_sceneSwitcherSaveTimer->setInterval(200);
+	connect(m_sceneSwitcherSaveTimer, &QTimer::timeout, this, &PluginSettingsWindow::saveSceneSwitcherSettings);
+
 	connect(m_maxBitrateSpinBox, &QSpinBox::valueChanged, this, &PluginSettingsWindow::onMaxBitrateChanged);
 	connect(m_addSplitButton, &QToolButton::clicked, this, [this]() {
 		const int target = m_focusedPartitionSettings >= 0 ? m_focusedPartitionSettings : 0;
@@ -280,7 +285,7 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	connect(m_sourcePartitionSelector, &SourcePartitionSelector::onPartitionClicked, this,
 		&PluginSettingsWindow::onPartitionClicked);
 
-	onPartitionSelectorValueChanged();
+	loadSceneSwitcherSettings();
 	onPartitionClicked(0);
 
 	m_sourcePartitionSelector->setMinimumWidth(500);
@@ -290,7 +295,19 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 }
 
 PluginSettingsWindow::~PluginSettingsWindow() {
+	if (m_sceneSwitcherSaveTimer && m_sceneSwitcherSaveTimer->isActive()) {
+		m_sceneSwitcherSaveTimer->stop();
+		saveSceneSwitcherSettings();
+	}
 	obs_frontend_remove_event_callback(onFrontendEvent, this);
+}
+
+void PluginSettingsWindow::hideEvent(QHideEvent *event) {
+	if (m_sceneSwitcherSaveTimer && m_sceneSwitcherSaveTimer->isActive()) {
+		m_sceneSwitcherSaveTimer->stop();
+		saveSceneSwitcherSettings();
+	}
+	QWidget::hideEvent(event);
 }
 
 void PluginSettingsWindow::onFrontendEvent(const obs_frontend_event event, void *data) {
@@ -370,8 +387,10 @@ void PluginSettingsWindow::onPartitionSelectorValueChanged() {
 
 		connect(card, &PartitionSettingsWidget::onPartitionFocused, this,
 			&PluginSettingsWindow::onPartitionFocused);
-		connect(card, &PartitionSettingsWidget::onSceneChanged, this,
-			&PluginSettingsWindow::syncPartitionSceneNames);
+		connect(card, &PartitionSettingsWidget::onSceneChanged, this, [this]() {
+			syncPartitionSceneNames();
+			scheduleSaveSceneSwitcherSettings();
+		});
 		connect(card, &PartitionSettingsWidget::onSplitRequested, this,
 			&PluginSettingsWindow::onPartitionSplitRequested);
 		connect(card, &PartitionSettingsWidget::onRemoveRequested, this,
@@ -397,6 +416,7 @@ void PluginSettingsWindow::onPartitionSelectorValueChanged() {
 	}
 
 	syncPartitionSceneNames();
+	scheduleSaveSceneSwitcherSettings();
 }
 
 void PluginSettingsWindow::syncPartitionSceneNames() {
@@ -468,10 +488,97 @@ void PluginSettingsWindow::onPartitionRemoveRequested(const int partition) {
 
 void PluginSettingsWindow::onMaxBitrateChanged(const int maxBitrate) {
 	m_sourcePartitionSelector->setMaxValue(maxBitrate);
+	saveSceneSwitcherSettings();
+}
 
-	if (PluginFrontend::isRunning()) {
-		obs_data_t *const settings = PluginFrontend::get()->getSettingsObject();
-		obs_data_set_int(settings, "sceneSwitcherMaxBitrate", maxBitrate);
-		PluginFrontend::get()->saveSettingsObject();
+void PluginSettingsWindow::loadSceneSwitcherSettings() {
+	if (!PluginFrontend::isRunning()) {
+		onPartitionSelectorValueChanged();
+		return;
 	}
+
+	m_loadingSceneSwitcherSettings = true;
+
+	obs_data_t *const settings = PluginFrontend::get()->getSettingsObject();
+
+	QList<int> splits;
+	if (obs_data_array_t *const splitsArray = obs_data_get_array(settings, "sceneSwitcherSplits")) {
+		const size_t count = obs_data_array_count(splitsArray);
+		splits.reserve(static_cast<qsizetype>(count));
+		for (size_t i = 0; i < count; ++i) {
+			if (obs_data_t *const item = obs_data_array_item(splitsArray, i)) {
+				splits.append(static_cast<int>(obs_data_get_int(item, "value")));
+				obs_data_release(item);
+			}
+		}
+		obs_data_array_release(splitsArray);
+	}
+
+	if (!splits.isEmpty()) {
+		m_sourcePartitionSelector->setHandleValues(splits);
+	}
+
+	onPartitionSelectorValueChanged();
+
+	if (obs_data_array_t *const scenesArray = obs_data_get_array(settings, "sceneSwitcherScenes")) {
+		const size_t count = obs_data_array_count(scenesArray);
+		for (size_t i = 0; i < count && static_cast<qsizetype>(i) < m_partitionSettings.count(); ++i) {
+			if (obs_data_t *const item = obs_data_array_item(scenesArray, i)) {
+				const char *const scene = obs_data_get_string(item, "scene");
+				if (scene && scene[0] != '\0') {
+					m_partitionSettings.at(static_cast<qsizetype>(i))
+						->setSelectedScene(QString::fromUtf8(scene));
+				}
+				obs_data_release(item);
+			}
+		}
+		obs_data_array_release(scenesArray);
+	}
+
+	syncPartitionSceneNames();
+	m_loadingSceneSwitcherSettings = false;
+}
+
+void PluginSettingsWindow::scheduleSaveSceneSwitcherSettings() {
+	if (m_loadingSceneSwitcherSettings || !PluginFrontend::isRunning()) {
+		return;
+	}
+
+	m_sceneSwitcherSaveTimer->start();
+}
+
+void PluginSettingsWindow::saveSceneSwitcherSettings() {
+	if (m_loadingSceneSwitcherSettings || !PluginFrontend::isRunning()) {
+		return;
+	}
+
+	if (m_sceneSwitcherSaveTimer->isActive()) {
+		m_sceneSwitcherSaveTimer->stop();
+	}
+
+	obs_data_t *const settings = PluginFrontend::get()->getSettingsObject();
+	obs_data_set_int(settings, "sceneSwitcherMaxBitrate", m_sourcePartitionSelector->maxValue());
+
+	obs_data_array_t *const splitsArray = obs_data_array_create();
+	const QList<int> splits = m_sourcePartitionSelector->getHandleValues();
+	for (const int value : splits) {
+		obs_data_t *const item = obs_data_create();
+		obs_data_set_int(item, "value", value);
+		obs_data_array_push_back(splitsArray, item);
+		obs_data_release(item);
+	}
+	obs_data_set_array(settings, "sceneSwitcherSplits", splitsArray);
+	obs_data_array_release(splitsArray);
+
+	obs_data_array_t *const scenesArray = obs_data_array_create();
+	for (const PartitionSettingsWidget *const partition : m_partitionSettings) {
+		obs_data_t *const item = obs_data_create();
+		obs_data_set_string(item, "scene", partition->selectedScene().toUtf8().constData());
+		obs_data_array_push_back(scenesArray, item);
+		obs_data_release(item);
+	}
+	obs_data_set_array(settings, "sceneSwitcherScenes", scenesArray);
+	obs_data_array_release(scenesArray);
+
+	PluginFrontend::get()->saveSettingsObject();
 }

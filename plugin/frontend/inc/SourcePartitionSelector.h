@@ -23,6 +23,7 @@ public:
 
 	void highlightPartition(int partition);
 	void setHandleValue(int index, int value) const;
+	void setHandleValues(const QList<int> &values);
 	void addSplitInPartition(int partitionIndex);
 	void removeHandle(int index);
 	void clearHandles();

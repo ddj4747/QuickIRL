@@ -28,6 +28,9 @@ public:
 
 	PluginSettingsWindow &operator=(const PluginSettingsWindow &&) = delete;
 
+protected:
+	void hideEvent(QHideEvent *event) override;
+
 private slots:
 	void onPartitionSelectorValueChanged();
 	void onPartitionClicked(int partition);
@@ -42,6 +45,9 @@ private:
 
 	void setFocusedPartition(int partition);
 	void saveConnectionSettings();
+	void loadSceneSwitcherSettings();
+	void scheduleSaveSceneSwitcherSettings();
+	void saveSceneSwitcherSettings();
 	void refreshIcons() const;
 
 	QTabWidget *m_tabs{nullptr};
@@ -59,9 +65,11 @@ private:
 	QList<PartitionSettingsWidget *> m_partitionSettings;
 	QVBoxLayout *m_mainLayout;
 	QTimer *m_refreshSourcesTimer;
+	QTimer *m_sceneSwitcherSaveTimer;
 	QString m_savedConnectionMethod;
 	QString m_savedRelayUrl;
 	QString m_savedRelayApiKey;
 	int m_focusedPartitionSettings = -1;
 	bool m_ignoreHoverFocus = false;
+	bool m_loadingSceneSwitcherSettings = false;
 };

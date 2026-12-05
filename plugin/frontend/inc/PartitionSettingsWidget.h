@@ -19,8 +19,9 @@ public:
 					 int min = 0, int max = INT_MAX);
 	~PartitionSettingsWidget() override;
 
-	void updateValue(int max);
+	void updateValue(int max) const;
 	void setHighlighted(bool highlighted);
+	void setSelectedScene(const QString &sceneName);
 	[[nodiscard]] QString selectedScene() const;
 
 signals:
@@ -38,7 +39,7 @@ private:
 	static void onFrontendEvent(obs_frontend_event event, void *data);
 
 	void onValueChanged() const;
-	void refreshSceneBox() const;
+	void refreshSceneBox();
 	void refreshIcons() const;
 
 	SourcePartitionSelector *m_selector;
@@ -60,6 +61,7 @@ private:
 	QSpinBox *m_maxValue;
 	QComboBox *m_sceneBox;
 
+	QString m_selectedScene;
 	int m_index;
 	bool m_highlighted = false;
 };

@@ -116,6 +116,11 @@ void SourcePartitionSelector::setHandleValue(const int index, const int value) c
 	m_slider->setValue(index, value);
 }
 
+void SourcePartitionSelector::setHandleValues(const QList<int> &values) {
+	m_slider->setValues(values);
+	update();
+}
+
 void SourcePartitionSelector::addSplitInPartition(const int partitionIndex) {
 	const QList<int> values = m_slider->values();
 	const int partitionCount = static_cast<int>(values.count()) + 1;

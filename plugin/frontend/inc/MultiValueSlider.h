@@ -16,6 +16,7 @@ public:
 
 	void addValue(int value);
 	void setValue(int index, int value);
+	void setValues(const QList<int> &values);
 
 	void removeValue(int index);
 	void clearValues();

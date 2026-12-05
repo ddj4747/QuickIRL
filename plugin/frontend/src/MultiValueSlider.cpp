@@ -56,6 +56,25 @@ void MultiValueSlider::setValue(const int index, int value) {
 	emit valuesChanged();
 }
 
+void MultiValueSlider::setValues(const QList<int> &values) {
+	QList<int> clamped;
+	clamped.reserve(values.size());
+	for (const int v : values) {
+		clamped.append(std::clamp(v, minimum(), maximum()));
+	}
+	std::sort(clamped.begin(), clamped.end());
+
+	if (m_values == clamped) {
+		return;
+	}
+
+	m_values = std::move(clamped);
+	m_activeValueIndex = -1;
+	m_hoveredValueIndex = -1;
+	update();
+	emit valuesChanged();
+}
+
 void MultiValueSlider::paintEvent(QPaintEvent *) {
 	QStylePainter painter(this);
 
