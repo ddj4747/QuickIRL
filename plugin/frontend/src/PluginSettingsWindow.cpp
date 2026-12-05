@@ -2,23 +2,27 @@
 #include <PluginFrontend.h>
 #include <PluginSource.h>
 #include <PortForwardUtils.h>
+#include <obs-helpers.h>
 #include <plugin-support.h>
 #include <QButtonGroup>
-#include <QFrame>
+#include <QFont>
 #include <QFormLayout>
+#include <QFrame>
 #include <QGroupBox>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QRadioButton>
 #include <QTabWidget>
 #include <QTimer>
+#include <algorithm>
 
 PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	: QWidget(parent, Qt::Window),
 	  m_sourcePartitionSelector(new SourcePartitionSelector(this, 0, 10000)),
+	  m_partitionScrollArea(new QScrollArea(this)),
 	  m_partitionScrollContent(new QWidget(this)),
 	  m_partitionSettingsLayout(new QVBoxLayout(m_partitionScrollContent)),
-	  m_partitionScrollArea(new QScrollArea(this)),
 	  m_mainLayout(new QVBoxLayout(this)),
 	  m_refreshSourcesTimer(new QTimer(this)) {
 
@@ -28,8 +32,8 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	m_mainLayout->setSpacing(12);
 	m_mainLayout->setAlignment(Qt::AlignTop);
 
-	m_partitionSettingsLayout->setContentsMargins(0, 0, 0, 0);
-	m_partitionSettingsLayout->setSpacing(12);
+	m_partitionSettingsLayout->setContentsMargins(0, 0, 4, 0);
+	m_partitionSettingsLayout->setSpacing(8);
 	m_partitionSettingsLayout->setAlignment(Qt::AlignTop);
 
 	m_partitionScrollArea->setWidget(m_partitionScrollContent);
@@ -37,9 +41,9 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	m_partitionScrollArea->setFrameShape(QFrame::NoFrame);
 	m_partitionScrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 
-	QTabWidget *const tabs = new QTabWidget(this);
-	QWidget *const generalTab = new QWidget(tabs);
-	QWidget *const sceneSwitcherTab = new QWidget(tabs);
+	m_tabs = new QTabWidget(this);
+	QWidget *const generalTab = new QWidget(m_tabs);
+	QWidget *const sceneSwitcherTab = new QWidget(m_tabs);
 	QVBoxLayout *const generalLayout = new QVBoxLayout(generalTab);
 	QGroupBox *const connectionGroup = new QGroupBox(QStringLiteral("Connection"), generalTab);
 	QVBoxLayout *const connectionLayout = new QVBoxLayout(connectionGroup);
@@ -170,16 +174,106 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	connect(availabilityTimer, &QTimer::timeout, generalTab, refreshAvailability);
 	availabilityTimer->start(std::chrono::seconds(1));
 
+	// Scene Switcher tab
 	QVBoxLayout *const sceneSwitcherLayout = new QVBoxLayout(sceneSwitcherTab);
-	sceneSwitcherLayout->addWidget(m_sourcePartitionSelector);
+	sceneSwitcherLayout->setContentsMargins(10, 10, 10, 10);
+	sceneSwitcherLayout->setSpacing(10);
+
+	QGroupBox *const rangeGroup = new QGroupBox(QStringLiteral("Bitrate Ranges"), sceneSwitcherTab);
+	QVBoxLayout *const rangeGroupLayout = new QVBoxLayout(rangeGroup);
+	rangeGroupLayout->setContentsMargins(10, 10, 10, 10);
+	rangeGroupLayout->setSpacing(8);
+
+	QHBoxLayout *const rangeToolbarLayout = new QHBoxLayout();
+	rangeToolbarLayout->setContentsMargins(0, 0, 0, 0);
+	rangeToolbarLayout->setSpacing(6);
+
+	m_hintLabel = new QLabel(
+		QStringLiteral("Click the slider track to add a split, drag handles to adjust, or right-click to remove."),
+		rangeGroup);
+	m_hintLabel->setWordWrap(true);
+
+	constexpr int kMinBitrateRange = 500;
+	constexpr int kMaxBitrateRange = 1000000;
+	constexpr int kDefaultMaxBitrate = 10000;
+	obs_data_set_default_int(settings, "sceneSwitcherMaxBitrate", kDefaultMaxBitrate);
+	const int savedMaxBitrate = std::clamp(static_cast<int>(obs_data_get_int(settings, "sceneSwitcherMaxBitrate")),
+					       kMinBitrateRange, kMaxBitrateRange);
+	m_sourcePartitionSelector->setMaxValue(savedMaxBitrate);
+
+	QLabel *const maxBitrateLabel = new QLabel(QStringLiteral("Max:"), rangeGroup);
+	m_maxBitrateSpinBox = new QSpinBox(rangeGroup);
+	m_maxBitrateSpinBox->setRange(kMinBitrateRange, kMaxBitrateRange);
+	m_maxBitrateSpinBox->setSingleStep(1000);
+	m_maxBitrateSpinBox->setSuffix(QStringLiteral(" kbps"));
+	m_maxBitrateSpinBox->setKeyboardTracking(false);
+	m_maxBitrateSpinBox->setValue(savedMaxBitrate);
+	m_maxBitrateSpinBox->setMinimumWidth(115);
+	m_maxBitrateSpinBox->setToolTip(QStringLiteral("Maximum bitrate for the scene switcher range"));
+
+	m_addSplitButton = new QToolButton(rangeGroup);
+	m_addSplitButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+	m_addSplitButton->setAutoRaise(true);
+	m_addSplitButton->setIconSize(QSize(14, 14));
+	m_addSplitButton->setText(QStringLiteral("Add Split"));
+	m_addSplitButton->setToolTip(QStringLiteral("Split the selected bitrate partition in half"));
+
+	m_resetSplitsButton = new QToolButton(rangeGroup);
+	m_resetSplitsButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+	m_resetSplitsButton->setAutoRaise(true);
+	m_resetSplitsButton->setIconSize(QSize(14, 14));
+	m_resetSplitsButton->setText(QStringLiteral("Reset"));
+	m_resetSplitsButton->setToolTip(QStringLiteral("Remove all split points"));
+
+	rangeToolbarLayout->addWidget(m_hintLabel, 1);
+	rangeToolbarLayout->addWidget(maxBitrateLabel);
+	rangeToolbarLayout->addWidget(m_maxBitrateSpinBox);
+	rangeToolbarLayout->addSpacing(4);
+	rangeToolbarLayout->addWidget(m_addSplitButton);
+	rangeToolbarLayout->addWidget(m_resetSplitsButton);
+
+	rangeGroupLayout->addLayout(rangeToolbarLayout);
+	rangeGroupLayout->addWidget(m_sourcePartitionSelector);
+
+	QHBoxLayout *const partitionsHeaderLayout = new QHBoxLayout();
+	partitionsHeaderLayout->setContentsMargins(2, 2, 2, 0);
+	partitionsHeaderLayout->setSpacing(6);
+
+	m_partitionsIconLabel = new QLabel(sceneSwitcherTab);
+	m_partitionsIconLabel->setFixedSize(16, 16);
+	m_partitionsIconLabel->setAlignment(Qt::AlignCenter);
+
+	m_partitionsHeaderLabel = new QLabel(QStringLiteral("Partitions (1)"), sceneSwitcherTab);
+	QFont headerFont = m_partitionsHeaderLabel->font();
+	headerFont.setBold(true);
+	m_partitionsHeaderLabel->setFont(headerFont);
+
+	partitionsHeaderLayout->addWidget(m_partitionsIconLabel);
+	partitionsHeaderLayout->addWidget(m_partitionsHeaderLabel);
+	partitionsHeaderLayout->addStretch(1);
+
+	sceneSwitcherLayout->addWidget(rangeGroup);
+	sceneSwitcherLayout->addLayout(partitionsHeaderLayout);
 	sceneSwitcherLayout->addWidget(m_partitionScrollArea, 1);
 
-	tabs->addTab(generalTab, QStringLiteral("General"));
-	tabs->addTab(sceneSwitcherTab, QStringLiteral("Scene Switcher"));
-	m_mainLayout->addWidget(tabs, 1);
+	m_tabs->addTab(generalTab, QStringLiteral("General"));
+	m_tabs->addTab(sceneSwitcherTab, QStringLiteral("Scene Switcher"));
+	m_mainLayout->addWidget(m_tabs, 1);
+
+	refreshIcons();
 
 	setMinimumWidth(700);
 	setMinimumHeight(600);
+
+	connect(m_maxBitrateSpinBox, &QSpinBox::valueChanged, this, &PluginSettingsWindow::onMaxBitrateChanged);
+	connect(m_addSplitButton, &QToolButton::clicked, this, [this]() {
+		const int target = m_focusedPartitionSettings >= 0 ? m_focusedPartitionSettings : 0;
+		onPartitionSplitRequested(target);
+	});
+	connect(m_resetSplitsButton, &QToolButton::clicked, this, [this]() {
+		m_sourcePartitionSelector->clearHandles();
+		setFocusedPartition(0);
+	});
 
 	connect(m_sourcePartitionSelector, &SourcePartitionSelector::onValuesChanged, this,
 		&PluginSettingsWindow::onPartitionSelectorValueChanged);
@@ -191,9 +285,46 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 
 	m_sourcePartitionSelector->setMinimumWidth(500);
 	setLayout(m_mainLayout);
+
+	obs_frontend_add_event_callback(onFrontendEvent, this);
 }
 
-PluginSettingsWindow::~PluginSettingsWindow() = default;
+PluginSettingsWindow::~PluginSettingsWindow() {
+	obs_frontend_remove_event_callback(onFrontendEvent, this);
+}
+
+void PluginSettingsWindow::onFrontendEvent(const obs_frontend_event event, void *data) {
+	if (event != OBS_FRONTEND_EVENT_THEME_CHANGED) {
+		return;
+	}
+
+	const auto *window = static_cast<PluginSettingsWindow *>(data);
+	window->refreshIcons();
+}
+
+void PluginSettingsWindow::refreshIcons() const {
+	if (m_tabs) {
+		m_tabs->setTabIcon(0, obs_helpers::getIconFromPath(QStringLiteral("settings/general.svg")));
+		m_tabs->setTabIcon(1, obs_helpers::getIconFromPath(QStringLiteral("sources/scene.svg")));
+	}
+	if (m_addSplitButton) {
+		m_addSplitButton->setIcon(obs_helpers::getIconFromPath(QStringLiteral("plus.svg")));
+	}
+	if (m_resetSplitsButton) {
+		m_resetSplitsButton->setIcon(obs_helpers::getIconFromPath(QStringLiteral("revert.svg")));
+	}
+	if (m_partitionsIconLabel) {
+		m_partitionsIconLabel->setPixmap(
+			obs_helpers::getIconFromPath(QStringLiteral("sources/scene.svg")).pixmap(14, 14));
+	}
+	if (m_hintLabel) {
+		QPalette hintPalette = palette();
+		QColor hintColor = hintPalette.color(QPalette::Text);
+		hintColor.setAlpha(165);
+		hintPalette.setColor(QPalette::WindowText, hintColor);
+		m_hintLabel->setPalette(hintPalette);
+	}
+}
 
 void PluginSettingsWindow::saveConnectionSettings() {
 	obs_data_t *const settings = PluginFrontend::get()->getSettingsObject();
@@ -217,15 +348,13 @@ void PluginSettingsWindow::saveConnectionSettings() {
 
 void PluginSettingsWindow::onPartitionSelectorValueChanged() {
 	const QList<int> values = m_sourcePartitionSelector->getHandleValues();
+	const int maxBitrate = m_sourcePartitionSelector->maxValue();
 	const qsizetype targetCount = values.count() + 1;
 
 	while (m_partitionSettings.count() > targetCount) {
 		PartitionSettingsWidget *widget = m_partitionSettings.back();
 		m_partitionSettingsLayout->removeWidget(widget);
-
-		disconnect(m_partitionSettings.back(), &PartitionSettingsWidget::onPartitionFocused, this,
-			   &PluginSettingsWindow::onPartitionFocused);
-
+		disconnect(widget, nullptr, this, nullptr);
 		m_partitionSettings.pop_back();
 		widget->deleteLater();
 	}
@@ -233,19 +362,50 @@ void PluginSettingsWindow::onPartitionSelectorValueChanged() {
 	while (m_partitionSettings.count() < targetCount) {
 		const int index = static_cast<int>(m_partitionSettings.count());
 		const int min = index == 0 ? 0 : values.at(index - 1);
-		const int max = index == values.count() ? 10000 : values.at(index);
+		const int max = index == values.count() ? maxBitrate : values.at(index);
 
-		m_partitionSettings.append(new PartitionSettingsWidget(m_partitionScrollContent,
-								       m_sourcePartitionSelector, index, min, max));
-		connect(m_partitionSettings.back(), &PartitionSettingsWidget::onPartitionFocused, this,
+		auto *card =
+			new PartitionSettingsWidget(m_partitionScrollContent, m_sourcePartitionSelector, index, min, max);
+		m_partitionSettings.append(card);
+
+		connect(card, &PartitionSettingsWidget::onPartitionFocused, this,
 			&PluginSettingsWindow::onPartitionFocused);
+		connect(card, &PartitionSettingsWidget::onSceneChanged, this,
+			&PluginSettingsWindow::syncPartitionSceneNames);
+		connect(card, &PartitionSettingsWidget::onSplitRequested, this,
+			&PluginSettingsWindow::onPartitionSplitRequested);
+		connect(card, &PartitionSettingsWidget::onRemoveRequested, this,
+			&PluginSettingsWindow::onPartitionRemoveRequested);
 
-		m_partitionSettingsLayout->addWidget(m_partitionSettings.back());
+		m_partitionSettingsLayout->addWidget(card);
 	}
 
 	for (PartitionSettingsWidget *const partition : m_partitionSettings) {
-		partition->updateValue(10000);
+		partition->updateValue(maxBitrate);
 	}
+
+	if (m_partitionsHeaderLabel) {
+		m_partitionsHeaderLabel->setText(QStringLiteral("Partitions (%1)").arg(targetCount));
+	}
+	if (m_resetSplitsButton) {
+		m_resetSplitsButton->setEnabled(!values.isEmpty());
+	}
+
+	if (m_focusedPartitionSettings >= m_partitionSettings.count()) {
+		m_focusedPartitionSettings = -1;
+		setFocusedPartition(static_cast<int>(m_partitionSettings.count()) - 1);
+	}
+
+	syncPartitionSceneNames();
+}
+
+void PluginSettingsWindow::syncPartitionSceneNames() {
+	QStringList sceneNames;
+	sceneNames.reserve(m_partitionSettings.count());
+	for (const PartitionSettingsWidget *const partition : m_partitionSettings) {
+		sceneNames.append(partition->selectedScene());
+	}
+	m_sourcePartitionSelector->setPartitionSceneNames(sceneNames);
 }
 
 void PluginSettingsWindow::setFocusedPartition(const int partition) {
@@ -285,4 +445,33 @@ void PluginSettingsWindow::onPartitionFocused(const int partition) {
 	}
 
 	setFocusedPartition(partition);
+}
+
+void PluginSettingsWindow::onPartitionSplitRequested(const int partition) {
+	m_sourcePartitionSelector->addSplitInPartition(partition);
+	const int nextFocus = std::clamp(partition + 1, 0, static_cast<int>(m_partitionSettings.count()) - 1);
+	onPartitionClicked(nextFocus);
+}
+
+void PluginSettingsWindow::onPartitionRemoveRequested(const int partition) {
+	const QList<int> values = m_sourcePartitionSelector->getHandleValues();
+	if (values.isEmpty()) {
+		return;
+	}
+
+	const int handleToRemove = (partition > 0) ? (partition - 1) : 0;
+	m_sourcePartitionSelector->removeHandle(handleToRemove);
+
+	const int nextFocus = std::clamp(partition - 1, 0, static_cast<int>(m_partitionSettings.count()) - 1);
+	setFocusedPartition(nextFocus);
+}
+
+void PluginSettingsWindow::onMaxBitrateChanged(const int maxBitrate) {
+	m_sourcePartitionSelector->setMaxValue(maxBitrate);
+
+	if (PluginFrontend::isRunning()) {
+		obs_data_t *const settings = PluginFrontend::get()->getSettingsObject();
+		obs_data_set_int(settings, "sceneSwitcherMaxBitrate", maxBitrate);
+		PluginFrontend::get()->saveSettingsObject();
+	}
 }

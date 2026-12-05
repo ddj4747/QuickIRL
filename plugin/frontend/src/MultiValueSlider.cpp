@@ -4,6 +4,7 @@
 #include <QStyle>
 #include <QStylePainter>
 #include <qevent.h>
+#include <algorithm>
 
 MultiValueSlider::MultiValueSlider(QWidget *parent) : QSlider(Qt::Horizontal, parent) {
 	setRange(0, 100);
@@ -17,15 +18,20 @@ MultiValueSlider::MultiValueSlider(QWidget *parent, const Qt::Orientation orient
 	setMouseTracking(true);
 }
 
-void MultiValueSlider::addValue(const int value) {
+void MultiValueSlider::addValue(int value) {
+	value = std::clamp(value, minimum(), maximum());
 	for (qsizetype i = 0; i < m_values.count(); i++) {
 		if (m_values.at(i) >= value) {
 			m_values.insert(i, value);
+			update();
+			emit valuesChanged();
 			return;
 		}
 	}
 
 	m_values.append(value);
+	update();
+	emit valuesChanged();
 }
 
 void MultiValueSlider::setValue(const int index, int value) {
@@ -255,12 +261,39 @@ void MultiValueSlider::removeValue(const int index) {
 	}
 
 	m_values.removeAt(index);
+	m_activeValueIndex = -1;
+	m_hoveredValueIndex = -1;
 	update();
 	emit valuesChanged();
 }
 
-void MultiValueSlider::setMaxValue(const int maxValue) {
+void MultiValueSlider::clearValues() {
+	if (m_values.isEmpty()) {
+		return;
+	}
+
+	m_values.clear();
+	m_activeValueIndex = -1;
+	m_hoveredValueIndex = -1;
+	update();
+	emit valuesChanged();
+}
+
+void MultiValueSlider::setMaxValue(int maxValue) {
+	maxValue = std::max(minimum() + 1, maxValue);
+	if (maximum() == maxValue) {
+		return;
+	}
+
 	setMaximum(maxValue);
+	for (int &value : m_values) {
+		if (value > maxValue) {
+			value = maxValue;
+		}
+	}
+
+	update();
+	emit valuesChanged();
 }
 
 int MultiValueSlider::getMaxValue() const {

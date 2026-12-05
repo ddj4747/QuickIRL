@@ -1,8 +1,12 @@
 #pragma once
 
-#include <QVBoxLayout>
+#include <QLabel>
 #include <QScrollArea>
+#include <QSpinBox>
+#include <QTabWidget>
 #include <QTimer>
+#include <QToolButton>
+#include <QVBoxLayout>
 #include <obs-frontend-api.h>
 #include <SourcePartitionSelector.h>
 #include <PartitionSettingsWidget.h>
@@ -28,10 +32,25 @@ private slots:
 	void onPartitionSelectorValueChanged();
 	void onPartitionClicked(int partition);
 	void onPartitionFocused(int partition);
+	void onPartitionSplitRequested(int partition);
+	void onPartitionRemoveRequested(int partition);
+	void onMaxBitrateChanged(int maxBitrate);
+	void syncPartitionSceneNames();
 
 private:
+	static void onFrontendEvent(obs_frontend_event event, void *data);
+
 	void setFocusedPartition(int partition);
 	void saveConnectionSettings();
+	void refreshIcons() const;
+
+	QTabWidget *m_tabs{nullptr};
+	QLabel *m_hintLabel{nullptr};
+	QLabel *m_partitionsIconLabel{nullptr};
+	QLabel *m_partitionsHeaderLabel{nullptr};
+	QSpinBox *m_maxBitrateSpinBox{nullptr};
+	QToolButton *m_addSplitButton{nullptr};
+	QToolButton *m_resetSplitsButton{nullptr};
 
 	SourcePartitionSelector *m_sourcePartitionSelector;
 	QScrollArea *m_partitionScrollArea;

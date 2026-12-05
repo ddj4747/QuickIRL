@@ -18,6 +18,7 @@ public:
 	void setValue(int index, int value);
 
 	void removeValue(int index);
+	void clearValues();
 
 	void setMaxValue(int maxValue);
 	NO_DISCARD int getMaxValue() const;

@@ -1,14 +1,15 @@
-#include <obs-frontend-api.h>
-#include <QMainWindow>
-#include <QPalette>
-#include <QColor>
 #include <SourcePartitionSelector.h>
+#include <obs-helpers.h>
+
+#include <QFontMetrics>
+#include <QMainWindow>
 #include <QPainter>
+#include <QPainterPath>
+#include <QPalette>
 #include <QPixmap>
-#include <QApplication>
+#include <QRect>
 #include <qevent.h>
-#include <EventManager.h>
-#include <FrontendEvents.h>
+#include <algorithm>
 
 QBrush SourcePartitionSelector::makeDiagHatchBrush(const QColor &color, const int lineWidth, const int spacing) {
 	const int size = spacing;
@@ -16,7 +17,7 @@ QBrush SourcePartitionSelector::makeDiagHatchBrush(const QColor &color, const in
 	pixmap.fill(Qt::transparent);
 
 	QPainter p(&pixmap);
-	p.setRenderHint(QPainter::Antialiasing, false);
+	p.setRenderHint(QPainter::Antialiasing, true);
 	p.setPen(QPen(color, lineWidth, Qt::SolidLine, Qt::FlatCap));
 
 	p.drawLine(0, 0, size, size);
@@ -29,18 +30,24 @@ QBrush SourcePartitionSelector::makeDiagHatchBrush(const QColor &color, const in
 
 SourcePartitionSelector::SourcePartitionSelector(QWidget *parent, const int minValue, const int maxValue)
 	: QWidget(parent),
-	  m_layout(new QHBoxLayout(this)),
+	  m_layout(new QVBoxLayout(this)),
 	  m_menu(new QMenu(this)),
 	  m_slider(new MultiValueSlider(this, Qt::Horizontal, minValue, maxValue)) {
 
-	m_layout->setContentsMargins(0, 0, 0, 0);
-	m_layout->setSpacing(0);
-	setMinimumHeight(80);
+	setMouseTracking(true);
 
-	m_removeValueAction = m_menu->addAction("Remove");
+	m_layout->setContentsMargins(0, BAR_HEIGHT + BAR_SLIDER_GAP, 0, SCALE_HEIGHT);
+	m_layout->setSpacing(0);
+	m_layout->addWidget(m_slider);
+
+	const int sliderHint = std::max(m_slider->sizeHint().height(), 22);
+	setMinimumHeight(BAR_HEIGHT + BAR_SLIDER_GAP + sliderHint + SCALE_HEIGHT);
+	setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+
+	m_removeValueAction = m_menu->addAction(QStringLiteral("Remove Split"));
 	connect(m_removeValueAction, &QAction::triggered, this, &SourcePartitionSelector::removeSelectedHandle);
 
-	m_layout->addWidget(m_slider, 1, Qt::AlignBottom);
+	refreshIcons();
 
 	connect(m_slider, &MultiValueSlider::valuesChanged, this, &SourcePartitionSelector::updatePartitions);
 	connect(m_slider, &MultiValueSlider::trackPressed, this, &SourcePartitionSelector::onSliderTrackPressed);
@@ -49,8 +56,51 @@ SourcePartitionSelector::SourcePartitionSelector(QWidget *parent, const int minV
 		&SourcePartitionSelector::onHoveredValueChanged);
 	connect(m_slider, &MultiValueSlider::onHandleRightClicked, this,
 		&SourcePartitionSelector::onHandleRightClicked);
-	connect(m_slider, &MultiValueSlider::onMouseLeave, this,
-		&SourcePartitionSelector::onSliderMouseLeave); // Ignore this clangd error, its bullshit
+	connect(m_slider, &MultiValueSlider::onMouseLeave, this, &SourcePartitionSelector::onSliderMouseLeave);
+
+	obs_frontend_add_event_callback(onFrontendEvent, this);
+}
+
+SourcePartitionSelector::~SourcePartitionSelector() {
+	obs_frontend_remove_event_callback(onFrontendEvent, this);
+}
+
+void SourcePartitionSelector::onFrontendEvent(const obs_frontend_event event, void *data) {
+	if (event != OBS_FRONTEND_EVENT_THEME_CHANGED) {
+		return;
+	}
+
+	auto *selector = static_cast<SourcePartitionSelector *>(data);
+	selector->refreshIcons();
+	selector->update();
+}
+
+void SourcePartitionSelector::refreshIcons() {
+	m_sceneIcon = obs_helpers::getIconFromPath(QStringLiteral("sources/scene.svg"));
+	if (m_removeValueAction) {
+		m_removeValueAction->setIcon(obs_helpers::getIconFromPath(QStringLiteral("trash.svg")));
+	}
+}
+
+QRect SourcePartitionSelector::barRect() const {
+	return {0, 0, width(), BAR_HEIGHT};
+}
+
+int SourcePartitionSelector::partitionAtPos(const QPointF &pos) const {
+	const QRect bar = barRect();
+	if (!bar.contains(pos.toPoint())) {
+		return -1;
+	}
+
+	const int value = m_slider->valueFromPixel(static_cast<int>(pos.x()));
+	const QList<int> values = m_slider->values();
+
+	int index = 0;
+	while (index < values.count() && value >= values.at(index)) {
+		++index;
+	}
+
+	return index;
 }
 
 void SourcePartitionSelector::highlightPartition(const int partition) {
@@ -66,126 +116,314 @@ void SourcePartitionSelector::setHandleValue(const int index, const int value) c
 	m_slider->setValue(index, value);
 }
 
+void SourcePartitionSelector::addSplitInPartition(const int partitionIndex) {
+	const QList<int> values = m_slider->values();
+	const int partitionCount = static_cast<int>(values.count()) + 1;
+	const int clampedIndex = std::clamp(partitionIndex, 0, partitionCount - 1);
+
+	const int from = (clampedIndex == 0) ? m_slider->getMinValue() : values.at(clampedIndex - 1);
+	const int to = (clampedIndex == values.count()) ? m_slider->getMaxValue() : values.at(clampedIndex);
+
+	if (to - from < 2) {
+		return;
+	}
+
+	const int mid = from + (to - from) / 2;
+	m_slider->addValue(mid);
+}
+
+void SourcePartitionSelector::removeHandle(const int index) {
+	m_slider->removeValue(index);
+}
+
+void SourcePartitionSelector::clearHandles() {
+	m_slider->clearValues();
+}
+
+void SourcePartitionSelector::setMaxValue(const int maxValue) {
+	m_slider->setMaxValue(maxValue);
+	update();
+}
+
+void SourcePartitionSelector::setPartitionSceneNames(const QStringList &sceneNames) {
+	if (m_partitionScenes == sceneNames) {
+		return;
+	}
+
+	m_partitionScenes = sceneNames;
+	update();
+}
+
 QList<int> SourcePartitionSelector::getHandleValues() const {
 	return m_slider->values();
 }
 
+int SourcePartitionSelector::minValue() const {
+	return m_slider->getMinValue();
+}
+
+int SourcePartitionSelector::maxValue() const {
+	return m_slider->getMaxValue();
+}
+
 void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 	QPainter painter(this);
-	painter.setRenderHint(QPainter::Antialiasing);
+	painter.setRenderHint(QPainter::Antialiasing, true);
 
-	void *main_window_void = obs_frontend_get_main_window();
-	if (!main_window_void) {
-		return;
-	}
+	const QPalette pal = palette();
+	const QColor baseColor = pal.color(QPalette::Base);
+	const QColor borderColor = pal.color(QPalette::Mid);
+	const QColor highlight = pal.color(QPalette::Highlight);
+	const QColor textColor = pal.color(QPalette::Text);
 
-	const QMainWindow *mainWindow = static_cast<QMainWindow *>(main_window_void);
-	const QPalette palette = mainWindow->palette();
-
-	const QColor highlight = palette.color(QPalette::Highlight);
-	const QColor muted = palette.color(QPalette::WindowText);
+	QColor mutedText = textColor;
+	mutedText.setAlpha(165);
 
 	QColor hatchEven = highlight;
-	hatchEven.setAlpha(90);
-	QColor hatchOdd = muted;
-	hatchOdd.setAlpha(70);
-
+	hatchEven.setAlpha(42);
+	QColor hatchOdd = textColor;
+	hatchOdd.setAlpha(26);
 	QColor hatchSelected = highlight;
-	hatchSelected.setAlpha(160);
+	hatchSelected.setAlpha(90);
 
-	QColor washSelected = highlight;
-	washSelected.setAlpha(45);
+	QColor fillEven = highlight;
+	fillEven.setAlpha(14);
+	QColor fillOdd = textColor;
+	fillOdd.setAlpha(8);
+	QColor fillHovered = highlight;
+	fillHovered.setAlpha(26);
+	QColor fillSelected = highlight;
+	fillSelected.setAlpha(46);
 
-	QColor dimOverlay = palette.color(QPalette::Window);
-	dimOverlay.setAlpha(110);
+	QColor dimOverlay = baseColor;
+	dimOverlay.setAlpha(80);
 
-	QPen pen;
-	pen.setWidth(3);
-	pen.setStyle(Qt::SolidLine);
+	const QBrush hatchBrushEven = makeDiagHatchBrush(hatchEven, 1, 8);
+	const QBrush hatchBrushOdd = makeDiagHatchBrush(hatchOdd, 1, 8);
+	const QBrush hatchBrushSelected = makeDiagHatchBrush(hatchSelected, 1, 8);
 
-	constexpr int kHatchLineWidth = 2;
-	constexpr int kHatchSpacing = 8;
-	const QBrush hatchBrushEven = makeDiagHatchBrush(hatchEven, kHatchLineWidth, kHatchSpacing);
-	const QBrush hatchBrushOdd = makeDiagHatchBrush(hatchOdd, kHatchLineWidth, kHatchSpacing);
-	const QBrush hatchBrushSelected = makeDiagHatchBrush(hatchSelected, kHatchLineWidth, kHatchSpacing);
+	const QRect bar = barRect();
+	const QRectF barF = QRectF(bar).adjusted(0.5, 0.5, -0.5, -0.5);
+	constexpr qreal kRadius = 4.0;
 
-	const int partitionHeight = m_slider->geometry().center().y();
-	const auto values = m_slider->values();
+	QPainterPath clipPath;
+	clipPath.addRoundedRect(barF, kRadius, kRadius);
+
+	painter.save();
+	painter.setClipPath(clipPath);
+	painter.fillRect(bar, baseColor);
+
+	const QList<int> values = m_slider->values();
 	const int partitionCount = static_cast<int>(values.count()) + 1;
 	const bool hasSelection = m_highlightedPartition >= 0 && m_highlightedPartition < partitionCount;
 
+	QFont titleFont = font();
+	titleFont.setPointSizeF(std::max(8.0, titleFont.pointSizeF()));
+	QFont selectedTitleFont = titleFont;
+	selectedTitleFont.setBold(true);
+
+	QFont subFont = font();
+	subFont.setPointSizeF(std::max(7.5, subFont.pointSizeF() - 1.0));
+
 	int selectedX = 0;
 	int selectedW = 0;
-	int prevX = 0;
+	int prevX = bar.left();
 
 	for (int i = 0; i < partitionCount; ++i) {
 		const int x = (i < values.count())
-				      ? m_slider->mapTo(this, QPoint(m_slider->pixelFromValue(values.at(i)), 0)).x()
-				      : width();
-		const int w = x - prevX;
-		const bool selected = i == m_highlightedPartition;
+				      ? std::clamp(m_slider->mapTo(this, QPoint(m_slider->pixelFromValue(values.at(i)), 0)).x(),
+						   bar.left(), bar.right() + 1)
+				      : (bar.right() + 1);
+		const int w = std::max(0, x - prevX);
+		const QRect segRect(prevX, bar.top(), w, bar.height());
+		const bool selected = (i == m_highlightedPartition);
+		const bool hovered = (i == m_hoveredPartition);
 
 		if (selected) {
-			pen.setColor(highlight);
-			painter.setBrush(hatchBrushSelected);
+			painter.fillRect(segRect, fillSelected);
+			painter.fillRect(segRect, hatchBrushSelected);
 			selectedX = prevX;
 			selectedW = w;
+		} else if (hovered) {
+			painter.fillRect(segRect, fillHovered);
+			painter.fillRect(segRect, (i % 2 == 0) ? hatchBrushEven : hatchBrushOdd);
 		} else if (i % 2 == 0) {
-			pen.setColor(highlight);
-			painter.setBrush(hatchBrushEven);
+			painter.fillRect(segRect, fillEven);
+			painter.fillRect(segRect, hatchBrushEven);
 		} else {
-			pen.setColor(muted);
-			painter.setBrush(hatchBrushOdd);
+			painter.fillRect(segRect, fillOdd);
+			painter.fillRect(segRect, hatchBrushOdd);
 		}
 
-		painter.setPen(pen);
-		painter.drawRect(prevX, 0, w, partitionHeight);
+		if (hasSelection && !selected && !hovered) {
+			painter.fillRect(segRect, dimOverlay);
+		}
 
-		if (hasSelection && !selected) {
-			painter.fillRect(prevX, 0, w, partitionHeight, dimOverlay);
+		// Segment divider line
+		if (i > 0) {
+			painter.setPen(QPen(borderColor, 1));
+			painter.drawLine(prevX, bar.top(), prevX, bar.bottom());
+		}
+
+		// Draw segment label & range if there's enough space
+		if (w >= 26) {
+			const int fromVal = (i == 0) ? m_slider->getMinValue() : values.at(i - 1);
+			const int toVal = (i == values.count()) ? m_slider->getMaxValue() : values.at(i);
+
+			const QString sceneName =
+				(i < m_partitionScenes.count() && !m_partitionScenes.at(i).isEmpty())
+					? m_partitionScenes.at(i)
+					: QStringLiteral("Partition %1").arg(i + 1);
+
+			const QRect contentRect = segRect.adjusted(6, 6, -6, -6);
+
+			if (contentRect.width() >= 52) {
+				const QFont &useTitleFont = selected ? selectedTitleFont : titleFont;
+				painter.setFont(useTitleFont);
+				const QFontMetrics titleFm(useTitleFont);
+
+				const int titleLineH = titleFm.height();
+				const QFontMetrics subFm(subFont);
+				const int subLineH = subFm.height();
+				const int totalH = titleLineH + 2 + subLineH;
+				const int startY = contentRect.center().y() - totalH / 2;
+
+				constexpr int kIconSize = 12;
+				constexpr int kIconGap = 4;
+				const bool showIcon = !m_sceneIcon.isNull() && contentRect.width() >= 76;
+
+				const int textAvailW =
+					showIcon ? (contentRect.width() - kIconSize - kIconGap) : contentRect.width();
+				const QString elidedTitle =
+					titleFm.elidedText(sceneName, Qt::ElideRight, std::max(0, textAvailW));
+				const int drawnTextW = titleFm.horizontalAdvance(elidedTitle);
+				const int rowTotalW = drawnTextW + (showIcon ? (kIconSize + kIconGap) : 0);
+				int curX = contentRect.center().x() - rowTotalW / 2;
+
+				if (showIcon) {
+					const QRect iconRect(curX, startY + (titleLineH - kIconSize) / 2, kIconSize,
+							     kIconSize);
+					m_sceneIcon.paint(&painter, iconRect, Qt::AlignCenter, QIcon::Normal);
+					curX += kIconSize + kIconGap;
+				}
+
+				painter.setPen(textColor);
+				painter.drawText(QRect(curX, startY, drawnTextW + 2, titleLineH),
+						 Qt::AlignVCenter | Qt::AlignLeft, elidedTitle);
+
+				painter.setFont(subFont);
+				painter.setPen(mutedText);
+				const QString rangeText = QStringLiteral("%1 - %2 kbps").arg(fromVal).arg(toVal);
+				const QString elidedRange =
+					subFm.elidedText(rangeText, Qt::ElideRight, contentRect.width());
+				painter.drawText(QRect(contentRect.left(), startY + titleLineH + 2, contentRect.width(),
+						       subLineH),
+						 Qt::AlignHCenter | Qt::AlignVCenter, elidedRange);
+			} else {
+				painter.setFont(selected ? selectedTitleFont : titleFont);
+				painter.setPen(textColor);
+				painter.drawText(contentRect, Qt::AlignCenter, QStringLiteral("#%1").arg(i + 1));
+			}
 		}
 
 		prevX = x;
 	}
 
-	if (!hasSelection) {
-		return;
+	// Highlight selected segment border + bottom accent strip
+	if (hasSelection && selectedW > 0) {
+		painter.setPen(QPen(highlight, 2));
+		painter.setBrush(Qt::NoBrush);
+		painter.drawRect(QRect(selectedX, bar.top(), selectedW, bar.height()).adjusted(1, 1, -1, -1));
+		painter.fillRect(selectedX, bar.bottom() - 2, selectedW, 3, highlight);
 	}
 
-	painter.fillRect(selectedX, 0, selectedW, partitionHeight, washSelected);
+	painter.restore();
 
-	pen.setColor(highlight);
-	pen.setWidth(2);
-	painter.setPen(pen);
+	// Outer crisp rounded border (matching OBS native frames)
+	painter.setPen(QPen(borderColor, 1));
 	painter.setBrush(Qt::NoBrush);
-	painter.drawRect(QRect(selectedX, 0, selectedW, partitionHeight).adjusted(1, 1, -1, -1));
+	painter.drawRoundedRect(barF, kRadius, kRadius);
 
-	painter.fillRect(selectedX, partitionHeight - 3, selectedW, 3, highlight);
+	// Scale labels below the slider
+	const int scaleTop = m_slider->geometry().bottom() + 2;
+	const int scaleH = std::max(0, height() - scaleTop);
+	if (scaleH >= 10) {
+		painter.setFont(subFont);
+		painter.setPen(mutedText);
+		const QFontMetrics fm(subFont);
+
+		const QString minLabel = QStringLiteral("%1 kbps").arg(m_slider->getMinValue());
+		const QString maxLabel = QStringLiteral("%1 kbps").arg(m_slider->getMaxValue());
+
+		const int minLabelW = fm.horizontalAdvance(minLabel);
+		const int maxLabelW = fm.horizontalAdvance(maxLabel);
+
+		const QRect minRect(0, scaleTop, minLabelW + 2, scaleH);
+		const QRect maxRect(width() - maxLabelW - 2, scaleTop, maxLabelW + 2, scaleH);
+
+		painter.drawText(minRect, Qt::AlignLeft | Qt::AlignVCenter, minLabel);
+		painter.drawText(maxRect, Qt::AlignRight | Qt::AlignVCenter, maxLabel);
+
+		// Draw split handle value labels with collision avoidance
+		int lastDrawnRight = minRect.right() + 8;
+		const int maxAllowedRight = maxRect.left() - 8;
+
+		painter.setPen(textColor);
+		for (int i = 0; i < values.count(); ++i) {
+			const int val = values.at(i);
+			const int handleX = m_slider->mapTo(this, QPoint(m_slider->pixelFromValue(val), 0)).x();
+			const QString label = QString::number(val);
+			const int labelW = fm.horizontalAdvance(label);
+			const int left = handleX - labelW / 2;
+			const int right = left + labelW;
+
+			if (left >= lastDrawnRight && right <= maxAllowedRight) {
+				painter.drawText(QRect(left, scaleTop, labelW + 2, scaleH), Qt::AlignCenter, label);
+				lastDrawnRight = right + 8;
+			}
+		}
+	}
 }
 
 void SourcePartitionSelector::mousePressEvent(QMouseEvent *event) {
-	const QPointF clickPosition = event->position();
-	if (clickPosition.y() >= m_slider->pos().y()) {
+	if (event->button() != Qt::LeftButton) {
 		event->ignore();
 		return;
 	}
 
-	const int value = m_slider->valueFromPixel(static_cast<int>(clickPosition.x()));
-	const auto &values = m_slider->values();
-
-	int index = 0;
-	while (index < values.count() && value >= values.at(index)) {
-		++index;
+	const int index = partitionAtPos(event->position());
+	if (index < 0) {
+		event->ignore();
+		return;
 	}
 
 	emit onPartitionClicked(index);
 	event->accept();
 }
 
+void SourcePartitionSelector::mouseMoveEvent(QMouseEvent *event) {
+	const int hovered = partitionAtPos(event->position());
+	if (hovered != m_hoveredPartition) {
+		m_hoveredPartition = hovered;
+		setCursor(hovered >= 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
+		update();
+	}
+
+	QWidget::mouseMoveEvent(event);
+}
+
+void SourcePartitionSelector::leaveEvent(QEvent *event) {
+	if (m_hoveredPartition != -1) {
+		m_hoveredPartition = -1;
+		unsetCursor();
+		update();
+	}
+
+	QWidget::leaveEvent(event);
+}
+
 void SourcePartitionSelector::onSliderTrackPressed(const int value) {
 	m_slider->addValue(value);
-	emit onValuesChanged();
-	updatePartitions();
 }
 
 void SourcePartitionSelector::updatePartitions() {
@@ -194,19 +432,15 @@ void SourcePartitionSelector::updatePartitions() {
 }
 
 void SourcePartitionSelector::onSliderMouseEnter(QEnterEvent *) const {
-	QApplication::setOverrideCursor(QCursor(Qt::DragCopyCursor));
+	m_slider->setCursor(Qt::PointingHandCursor);
 }
 
 void SourcePartitionSelector::onSliderMouseLeave(QEvent *) const {
-	QApplication::restoreOverrideCursor();
+	m_slider->unsetCursor();
 }
 
 void SourcePartitionSelector::onHoveredValueChanged(const int value) const {
-	if (value == -1) {
-		QApplication::setOverrideCursor(QCursor(Qt::DragCopyCursor));
-	} else {
-		QApplication::restoreOverrideCursor();
-	}
+	m_slider->setCursor(value >= 0 ? Qt::SizeHorCursor : Qt::PointingHandCursor);
 }
 
 void SourcePartitionSelector::onHandleRightClicked(const QMouseEvent *event, const int index) {
@@ -214,7 +448,12 @@ void SourcePartitionSelector::onHandleRightClicked(const QMouseEvent *event, con
 	m_menu->popup(m_slider->mapToGlobal(event->pos()));
 }
 
-void SourcePartitionSelector::removeSelectedHandle() const {
-	m_slider->removeValue(m_handleIndex);
-	emit onValuesChanged();
+void SourcePartitionSelector::removeSelectedHandle() {
+	if (m_handleIndex < 0) {
+		return;
+	}
+
+	const int idx = m_handleIndex;
+	m_handleIndex = -1;
+	m_slider->removeValue(idx);
 }

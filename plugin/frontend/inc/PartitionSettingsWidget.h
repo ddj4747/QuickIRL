@@ -1,16 +1,17 @@
 #pragma once
 
-#include <QGroupBox>
-#include <QSpinBox>
-#include <QLabel>
-#include <QVBoxLayout>
-#include <QHBoxLayout>
 #include <QComboBox>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QSpinBox>
+#include <QToolButton>
+#include <QVBoxLayout>
 #include <obs-frontend-api.h>
 
 class SourcePartitionSelector;
 
-class PartitionSettingsWidget final : public QGroupBox {
+class PartitionSettingsWidget final : public QFrame {
 	Q_OBJECT
 public:
 	PartitionSettingsWidget() = delete;
@@ -18,14 +19,19 @@ public:
 					 int min = 0, int max = INT_MAX);
 	~PartitionSettingsWidget() override;
 
-	void updateValue(int max) const;
+	void updateValue(int max);
 	void setHighlighted(bool highlighted);
+	[[nodiscard]] QString selectedScene() const;
 
 signals:
 	void onPartitionFocused(int index) const;
+	void onSceneChanged(int index, const QString &sceneName) const;
+	void onSplitRequested(int index) const;
+	void onRemoveRequested(int index) const;
 
 protected:
 	void enterEvent(QEnterEvent *event) override;
+	void mousePressEvent(QMouseEvent *event) override;
 	void paintEvent(QPaintEvent *event) override;
 
 private:
@@ -33,16 +39,21 @@ private:
 
 	void onValueChanged() const;
 	void refreshSceneBox() const;
+	void refreshIcons() const;
 
 	SourcePartitionSelector *m_selector;
+	QLabel *m_headerIconLabel;
+	QLabel *m_titleLabel;
+	QLabel *m_rangeBadgeLabel;
+	QToolButton *m_splitButton;
+	QToolButton *m_removeButton;
+
 	QLabel *m_minValueLabel;
 	QLabel *m_maxValueLabel;
 	QLabel *m_sceneBoxLabel;
 
-	QHBoxLayout *m_minValueLayout;
-	QHBoxLayout *m_maxValueLayout;
-	QHBoxLayout *m_sceneBoxLayout;
-
+	QHBoxLayout *m_headerLayout;
+	QHBoxLayout *m_controlsLayout;
 	QVBoxLayout *m_mainLayout;
 
 	QSpinBox *m_minValue;
