@@ -114,7 +114,8 @@ public:
 	SRT_FrameReceiver(SRT_FrameReceiver &&) = delete;
 	SRT_FrameReceiver &operator=(SRT_FrameReceiver &&) = delete;
 
-	explicit SRT_FrameReceiver(uint16_t port, std::string streamID, std::map<AVCodecID, const AVCodec *> codecs);
+	explicit SRT_FrameReceiver(uint16_t port, std::string streamID, std::map<AVCodecID, const AVCodec *> codecs,
+				   std::string host = "127.0.0.1");
 	~SRT_FrameReceiver();
 
 	void connectReceiver(std::function<void(obs_source_frame)> &&frameCallback,
@@ -164,6 +165,7 @@ private:
 	std::function<void(obs_source_audio)> m_audioCallback;
 
 	std::string m_streamID;
+	std::string m_host;
 	std::map<AVCodecID, const AVCodec *> m_codecs;
 
 	std::mutex m_mutex;

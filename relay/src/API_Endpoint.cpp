@@ -298,7 +298,7 @@ StreamProtocol API_Endpoint::feedProtocol(const std::string &protocol) {
 void API_Endpoint::startFeed(const std::string &protocol, const std::string &streamKey, const std::string &host) {
 	const StreamProtocol selectedProtocol = feedProtocol(protocol);
 	GoIRL_Process *const goIrl = selectedProtocol == StreamProtocol::SRTLA
-					     ? new GoIRL_Process(m_config.srtlaPort, m_goIrlPath)
+					     ? new GoIRL_Process(m_config.srtlaPort, m_config.srtlaSrtPort, m_goIrlPath)
 					     : nullptr;
 	FeedContext *const context = new FeedContext(streamKey, selectedProtocol, host, m_mediaManager.get(), goIrl);
 
@@ -325,6 +325,16 @@ void API_Endpoint::startFeed(const std::string &protocol, const std::string &str
 			feed->second.error = message.toStdString();
 		}
 	});
+	const auto setAvailable = [this, streamKey](const bool available) {
+		const std::lock_guard<std::mutex> lock(m_feedsMutex);
+		const std::map<std::string, FeedInfo>::iterator feed = m_feeds.find(streamKey);
+
+		if (feed != m_feeds.end()) {
+			feed->second.available = available;
+		}
+	};
+	QObject::connect(context, &FeedContext::available, context, [setAvailable] { setAvailable(true); });
+	QObject::connect(context, &FeedContext::unavailable, context, [setAvailable] { setAvailable(false); });
 	QObject::connect(context, &FeedContext::stopped, context, [this, streamKey, context] {
 		{
 			const std::lock_guard<std::mutex> lock(m_feedsMutex);
@@ -400,6 +410,16 @@ void API_Endpoint::registerEndpoints() {
 
 		QJsonObject response;
 		response.insert(QStringLiteral("link"), QString::fromStdString(link));
+
+		if (const StreamProtocol selected = feedProtocol(protocol); selected == StreamProtocol::SRTLA) {
+			response.insert(QStringLiteral("readPort"), m_config.srtlaSrtPort);
+			response.insert(QStringLiteral("readStreamId"), QString::fromStdString(streamKey + "-client"));
+		} else {
+			response.insert(QStringLiteral("readPort"), m_config.srtPort);
+			response.insert(QStringLiteral("readStreamId"),
+					MediamtxManager::readStreamId(streamKey, selected));
+		}
+
 		res.set_content(QJsonDocument(response).toJson(QJsonDocument::Compact).toStdString(),
 				"application/json");
 		res.status = 202;
@@ -514,6 +534,7 @@ void API_Endpoint::registerEndpoints() {
 				entry.insert(QStringLiteral("streamKey"), QString::fromStdString(streamKey));
 				entry.insert(QStringLiteral("status"), QString::fromStdString(feed.status));
 				entry.insert(QStringLiteral("link"), QString::fromStdString(feed.link));
+				entry.insert(QStringLiteral("available"), feed.available);
 
 				if (!feed.error.empty()) {
 					entry.insert(QStringLiteral("error"), QString::fromStdString(feed.error));

@@ -309,8 +309,9 @@ bool SRT_FrameReceiver::transferHardwareFrame(AVFrame *input, AVFrame *&output) 
 }
 
 SRT_FrameReceiver::SRT_FrameReceiver(const uint16_t port, std::string streamID,
-				     std::map<AVCodecID, const AVCodec *> codecs)
+				     std::map<AVCodecID, const AVCodec *> codecs, std::string host)
 	: m_streamID(std::move(streamID)),
+	  m_host(std::move(host)),
 	  m_codecs(std::move(codecs)),
 	  m_port(port) {}
 
@@ -688,7 +689,8 @@ bool SRT_FrameReceiver::openStream() {
 	av_dict_set(&options, "transtype", "live", 0);
 	av_dict_set(&options, "streamid", m_streamID.c_str(), 0);
 
-	const std::string url = std::format("srt://127.0.0.1:{}", m_port);
+	const std::string host = m_host.find(':') != std::string::npos ? std::format("[{}]", m_host) : m_host;
+	const std::string url = std::format("srt://{}:{}", host, m_port);
 	const int ret = avformat_open_input(&avFormatContext, url.c_str(), nullptr, &options);
 	av_dict_free(&options);
 

@@ -79,7 +79,7 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	relayLayout->addRow(QStringLiteral("Relay API key"), relayApiKey);
 	QLabel *const relayPlaybackNotice = new QLabel(
 		QStringLiteral(
-			"Relay feed creation is available, but receiving relay video in OBS is not supported yet."),
+			"OBS reads relay video over SRT, so the relay's SRT ports must be reachable over UDP (default 8890, and 5001 for SRTLA)."),
 		relaySettings);
 	relayPlaybackNotice->setWordWrap(true);
 	relayLayout->addRow(relayPlaybackNotice);

@@ -36,6 +36,7 @@ public:
 	NO_DISCARD bool running() const;
 	NO_DISCARD bool ready() const;
 	QString publishLink(const std::string &streamId, StreamProtocol protocol, const std::string &host) const;
+	static QString readStreamId(const std::string &streamId, StreamProtocol protocol);
 	void addInput(const std::string &streamId, StreamProtocol protocol, const std::string &ip);
 	void removeInput(const std::string &streamId, StreamProtocol protocol);
 

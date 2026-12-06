@@ -4,18 +4,13 @@
 #include <spdlog/spdlog.h>
 #include <filesystem>
 #include <QThread>
-#include <QUdpSocket>
 
 static constexpr int c_stopTimeoutMs = 5000;
 
-GoIRL_Process::GoIRL_Process(const uint16_t port, const QString &executablePath)
+GoIRL_Process::GoIRL_Process(const uint16_t port, const uint16_t srtPort, const QString &executablePath)
 	: m_executablePath(executablePath),
-	  m_port(port) {
-	QUdpSocket socket;
-
-	if (socket.bind(QHostAddress::AnyIPv4, 0))
-		m_localSrtPort = socket.localPort();
-}
+	  m_port(port),
+	  m_localSrtPort(srtPort) {}
 
 GoIRL_Process::~GoIRL_Process() {
 	if (m_process != nullptr) {
@@ -35,7 +30,7 @@ void GoIRL_Process::startServer(const std::string &streamKey) {
 	}
 
 	if (m_localSrtPort == 0) {
-		spdlog::error("failed to allocate a local SRT port");
+		spdlog::error("go-irl SRT port is not configured");
 		emit serverError(ServerError::FailedToStart);
 		return;
 	}
@@ -62,7 +57,7 @@ void GoIRL_Process::startServer(const std::string &streamKey) {
 
 	const QString streamIdArgument = QString::fromUtf8(streamKey.data(), static_cast<qsizetype>(streamKey.size()));
 
-	spdlog::info("starting go-irl SRTLA on {}, local SRT on {}", m_port, m_localSrtPort);
+	spdlog::info("starting go-irl SRTLA on {}, SRT downstream on {}", m_port, m_localSrtPort);
 	m_process->start(m_executablePath,
 			 {QStringLiteral("-mode=server"), QStringLiteral("-cli"), QStringLiteral("-insecure"),
 			  QStringLiteral("-verbose"), QStringLiteral("-srtla-port=") + QString::number(m_port),

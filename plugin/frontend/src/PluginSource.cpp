@@ -734,7 +734,14 @@ void PluginSource::startFrameReceiver() {
 		return;
 	}
 
-	if (m_protocol == StreamProtocol::SRTLA) {
+	const std::optional<SrtReadSource> remote =
+		m_connectionHandler ? m_connectionHandler->remoteSrtSource() : std::nullopt;
+
+	if (remote) {
+		obs_log(LOG_INFO, "reading relay stream from %s:%u as %s", remote->host.c_str(), remote->port,
+			remote->streamId.c_str());
+		m_frameReceiver = new SRT_FrameReceiver(remote->port, remote->streamId, m_selectedCodecs, remote->host);
+	} else if (m_protocol == StreamProtocol::SRTLA) {
 		const uint16_t port = m_connectionHandler ? m_connectionHandler->localSrtPort() : 0;
 		if (port == 0) {
 			obs_log(LOG_ERROR, "SRTLA reader has no local SRT port");

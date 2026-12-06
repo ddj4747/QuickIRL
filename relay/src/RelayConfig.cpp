@@ -28,6 +28,7 @@ ports:
   api: 8080
   obs_control: 8081
   srtla: 5000
+  srtla_srt: 5001
   srt: 8890
   rtsp: 8554
   rtp: 8000
@@ -62,7 +63,8 @@ ports:
 	RelayConfig parsed;
 	const std::map<std::string, uint16_t RelayConfig::*> fields = {
 		{"api", &RelayConfig::apiPort},          {"obs_control", &RelayConfig::obsControlPort},
-		{"srtla", &RelayConfig::srtlaPort},      {"srt", &RelayConfig::srtPort},
+		{"srtla", &RelayConfig::srtlaPort},      {"srtla_srt", &RelayConfig::srtlaSrtPort},
+		{"srt", &RelayConfig::srtPort},
 		{"rtsp", &RelayConfig::rtspPort},        {"rtp", &RelayConfig::rtpPort},
 		{"rtcp", &RelayConfig::rtcpPort},        {"rtmp", &RelayConfig::rtmpPort},
 		{"webrtc", &RelayConfig::webRtcPort},    {"moq", &RelayConfig::moqPort},

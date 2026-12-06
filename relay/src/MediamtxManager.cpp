@@ -186,6 +186,10 @@ QString MediamtxManager::pathName(const std::string &streamId, const StreamProto
 	return protocol == StreamProtocol::RTMP ? QStringLiteral("app/%1").arg(name) : name;
 }
 
+QString MediamtxManager::readStreamId(const std::string &streamId, const StreamProtocol protocol) {
+	return QStringLiteral("read:") + pathName(streamId, protocol);
+}
+
 QString MediamtxManager::publishLink(const std::string &streamId, const StreamProtocol protocol,
 				     const std::string &host) const {
 	const QString mediaPath = pathName(streamId, protocol);

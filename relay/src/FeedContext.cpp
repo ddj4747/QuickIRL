@@ -75,6 +75,7 @@ FeedContext::FeedContext(std::string streamKey, const StreamProtocol protocol, s
 				m_link = m_mediaManager->publishLink(m_streamKey, m_protocol, m_address);
 				m_state = State::Running;
 				emit started(m_link);
+				emit available();
 			}
 		});
 		connect(m_goIrl, &GoIRL_Process::serverStopped, this, [this] {

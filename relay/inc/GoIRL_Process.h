@@ -19,7 +19,7 @@ public:
 	GoIRL_Process(const GoIRL_Process &) = delete;
 	GoIRL_Process &operator=(const GoIRL_Process &) = delete;
 
-	explicit GoIRL_Process(uint16_t port, const QString &executablePath);
+	explicit GoIRL_Process(uint16_t port, uint16_t srtPort, const QString &executablePath);
 	~GoIRL_Process() override;
 
 	void startServer(const std::string &streamKey);

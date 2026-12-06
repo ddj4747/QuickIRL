@@ -58,6 +58,7 @@ private:
 		std::string status;
 		std::string error;
 		std::string link;
+		bool available{false};
 	};
 
 	std::unique_ptr<MediamtxManager> m_mediaManager;

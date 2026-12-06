@@ -18,12 +18,16 @@ and `SRTLA`.
 - `POST /feeds` with JSON `{"protocol":"SRT","streamKey":"example"}` adds a
   feed and returns `202` with a `link` to the requested feed. Duplicate stream
   keys return `409`. The link is returned immediately; check the feed status to
-  see when startup completes.
+  see when startup completes. The response also includes `readPort` and
+  `readStreamId`, which an SRT caller uses to read the feed from the relay
+  host. SRTLA feeds are read from `ports.srtla_srt` with stream ID
+  `<streamKey>-client`; other feeds are read from `ports.srt`.
 - `DELETE /feeds` with the same JSON starts removal and returns `202`, or `404`
   if it does not exist.
 - `GET /feeds` returns a JSON array of objects containing `protocol`,
-  `streamKey`, `link`, and `status` (`starting`, `running`, `stopping`, or
-  `failed`). Failed entries include an `error` field.
+  `streamKey`, `link`, `status` (`starting`, `running`, `stopping`, or
+  `failed`), and `available` (whether a publisher is currently sending).
+  Failed entries include an `error` field.
 - `GET /obs-control` returns the public OBS control HTTPS `address` and OBS
   `websocket` connection URL, for example
   `{"address":"https://relay.example:8081","websocket":"wss://relay.example:8081/_relay/obs"}`.
@@ -71,6 +75,7 @@ ports:
   api: 8080
   obs_control: 8081
   srtla: 5000
+  srtla_srt: 5001
   srt: 8890
   rtsp: 8554
   rtp: 8000
