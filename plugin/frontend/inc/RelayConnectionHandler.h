@@ -4,9 +4,6 @@
 #include <QByteArray>
 #include <QUrl>
 
-class QNetworkAccessManager;
-class QNetworkReply;
-
 class RelayConnectionHandler final : public ConnectionHandler {
 public:
 	using ConnectionHandler::ConnectionHandler;
@@ -17,12 +14,13 @@ public:
 
 private:
 	void sendStartRequest();
-	QNetworkAccessManager *m_network{nullptr};
-	QNetworkReply *m_startReply{nullptr};
 	QUrl m_feedUrl;
 	QByteArray m_apiKey;
 	QByteArray m_requestBody;
 	std::string m_streamId;
 	int m_startAttempts{0};
+	uint64_t m_generation{0};
+	bool m_running{false};
+	bool m_startPending{false};
 	bool m_feedCreated{false};
 };

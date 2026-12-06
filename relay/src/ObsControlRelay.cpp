@@ -212,11 +212,11 @@ void ObsControlRelay::forward(const httplib::Request &request, httplib::Response
 }
 
 void ObsControlRelay::disconnectLocked() const {
-	for (const auto &val : m_pending | std::views::values) {
-		if (!val->completed) {
-			val->status = 503;
-			val->completed = true;
-			val->changed.notify_one();
+	for (const auto &[fst, snd] : m_pending) {
+		if (!snd->completed) {
+			snd->status = 503;
+			snd->completed = true;
+			snd->changed.notify_one();
 		}
 	}
 }

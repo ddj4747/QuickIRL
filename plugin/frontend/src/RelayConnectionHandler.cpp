@@ -1,15 +1,66 @@
+#define CPPHTTPLIB_OPENSSL_SUPPORT
+
 #include <RelayConnectionHandler.h>
 #include <PluginFrontend.h>
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
 #include <QPointer>
 #include <QRegularExpression>
+#include <QThreadPool>
 #include <QTimer>
+#include <httplib/httplib.h>
 #include <magic_enum/magic_enum.hpp>
 #include <chrono>
+#include <functional>
+
+namespace {
+struct RelayResponse {
+	int status{0};
+	std::string body;
+	std::string error;
+};
+
+// OBS ships Qt without TLS backends, so QNetworkAccessManager cannot do HTTPS there.
+RelayResponse sendRelayRequest(const QUrl &url, const QByteArray &apiKey, const bool remove,
+			       const QByteArray &body) {
+	const std::string origin =
+		url.adjusted(QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment | QUrl::RemoveUserInfo)
+			.toString()
+			.toStdString();
+	httplib::Client client(origin);
+	client.enable_server_certificate_verification(false);
+	client.enable_server_hostname_verification(false);
+	client.set_connection_timeout(std::chrono::seconds(10));
+	client.set_read_timeout(std::chrono::seconds(10));
+	client.set_write_timeout(std::chrono::seconds(10));
+
+	const httplib::Headers headers{{"Authorization", apiKey.toStdString()}};
+	const std::string path = url.path(QUrl::FullyEncoded).toStdString();
+	const std::string content = body.toStdString();
+	const httplib::Result result = remove ? client.Delete(path, headers, content, "application/json")
+					      : client.Post(path, headers, content, "application/json");
+
+	if (!result) {
+		return {0, {}, httplib::to_string(result.error())};
+	}
+
+	return {result->status, result->body, {}};
+}
+
+void runRelayRequest(const QUrl &url, const QByteArray &apiKey, const bool remove, const QByteArray &body,
+		     std::function<void(const RelayResponse &)> done = {}) {
+	QThreadPool::globalInstance()->start([url, apiKey, remove, body, done]() {
+		const RelayResponse response = sendRelayRequest(url, apiKey, remove, body);
+
+		if (done) {
+			QMetaObject::invokeMethod(
+				QCoreApplication::instance(), [done, response]() { done(response); },
+				Qt::QueuedConnection);
+		}
+	});
+}
+} // namespace
 
 RelayConnectionHandler::~RelayConnectionHandler() {
 	stop();
@@ -54,6 +105,7 @@ void RelayConnectionHandler::start(const std::string &streamId, const StreamProt
 	}
 
 	QUrl url(urlInput);
+	url.setScheme(scheme.toLower());
 	url.setPath(url.path().trimmed().remove(QRegularExpression(QStringLiteral("/+$"))) + QStringLiteral("/feeds"));
 	m_feedUrl = url;
 
@@ -62,7 +114,8 @@ void RelayConnectionHandler::start(const std::string &streamId, const StreamProt
 	body.insert(QStringLiteral("streamKey"), QString::fromStdString(streamId));
 	m_requestBody = QJsonDocument(body).toJson(QJsonDocument::Compact);
 
-	m_network = new QNetworkAccessManager(this);
+	++m_generation;
+	m_running = true;
 	m_streamId = streamId;
 	m_startAttempts = 0;
 	sendStartRequest();
@@ -70,116 +123,93 @@ void RelayConnectionHandler::start(const std::string &streamId, const StreamProt
 
 void RelayConnectionHandler::sendStartRequest() {
 	++m_startAttempts;
-	QNetworkRequest request(m_feedUrl);
-	request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-	request.setRawHeader("Authorization", m_apiKey);
-	request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-	request.setTransferTimeout(10000);
-	m_startReply = m_network->post(request, m_requestBody);
+	m_startPending = true;
 
-	QNetworkReply *const reply = m_startReply;
-	QNetworkAccessManager *const network = m_network;
+	const QPointer<RelayConnectionHandler> self(this);
+	const uint64_t generation = m_generation;
 	const QUrl feedUrl = m_feedUrl;
 	const QByteArray apiKey = m_apiKey;
 	const QByteArray requestBody = m_requestBody;
 	const std::string streamId = m_streamId;
-	const QPointer<RelayConnectionHandler> self(this);
 
-	connect(reply, &QNetworkReply::finished, network, [self, reply, network, feedUrl, apiKey, requestBody, streamId]() {
-		const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-		const QByteArray response = reply->readAll();
-		const QString error = reply->errorString();
-		reply->deleteLater();
-
-		if (!self || self->m_startReply != reply) {
-			if (status == 202) {
-				QNetworkRequest request(feedUrl);
-				request.setHeader(QNetworkRequest::ContentTypeHeader,
-						  QStringLiteral("application/json"));
-				request.setRawHeader("Authorization", apiKey);
-				request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
-						     QNetworkRequest::ManualRedirectPolicy);
-				request.setTransferTimeout(10000);
-				QNetworkReply *const deletion =
-					network->sendCustomRequest(request, "DELETE", requestBody);
-				connect(deletion, &QNetworkReply::finished, network, &QObject::deleteLater);
-			} else {
-				network->deleteLater();
-			}
-
-			return;
-		}
-
-		self->m_startReply = nullptr;
-
-		if (status != 202) {
-			if (status == 409 && self->m_startAttempts < 20) {
-				QTimer::singleShot(std::chrono::milliseconds(500), self, [self]() {
-					if (self && self->m_network) {
-						self->sendStartRequest();
+	runRelayRequest(feedUrl, apiKey, false, requestBody,
+			[self, generation, feedUrl, apiKey, requestBody, streamId](const RelayResponse &response) {
+				if (!self || !self->m_running || self->m_generation != generation) {
+					if (response.status == 202) {
+						runRelayRequest(feedUrl, apiKey, true, requestBody);
 					}
-				});
 
-				return;
-			}
+					return;
+				}
 
-			if (status == 401) {
-				emit self->streamError(
-					QString::fromStdString(streamId),
-					QStringLiteral(
-						"The relay rejected the API key. Check the key in the plugin connection settings."));
+				self->m_startPending = false;
 
-				return;
-			}
+				if (response.status != 202) {
+					if (response.status == 409 && self->m_startAttempts < 20) {
+						QTimer::singleShot(std::chrono::milliseconds(500), self,
+								   [self, generation]() {
+									   if (self && self->m_running &&
+									       self->m_generation == generation) {
+										   self->sendStartRequest();
+									   }
+								   });
 
-			emit self->streamError(
-				QString::fromStdString(streamId),
-				QStringLiteral("Relay feed request failed (%1): %2").arg(status).arg(error));
+						return;
+					}
 
-			return;
-		}
+					if (response.status == 401) {
+						emit self->streamError(
+							QString::fromStdString(streamId),
+							QStringLiteral(
+								"The relay rejected the API key. Check the key in the plugin connection settings."));
 
-		self->m_feedCreated = true;
-		const QString link =
-			QJsonDocument::fromJson(response).object().value(QStringLiteral("link")).toString();
+						return;
+					}
 
-		if (link.isEmpty()) {
-			emit self->streamError(QString::fromStdString(streamId),
-					       QStringLiteral("Relay returned no feed link"));
+					const std::string &detail =
+						response.error.empty() ? response.body : response.error;
+					emit self->streamError(QString::fromStdString(streamId),
+							       QStringLiteral("Relay feed request failed (%1): %2")
+								       .arg(response.status)
+								       .arg(QString::fromStdString(detail).trimmed()));
 
-			return;
-		}
+					return;
+				}
 
-		emit self->streamReady(QString::fromStdString(streamId), link);
-	});
+				self->m_feedCreated = true;
+				const QString link = QJsonDocument::fromJson(QByteArray::fromStdString(response.body))
+							     .object()
+							     .value(QStringLiteral("link"))
+							     .toString();
+
+				if (link.isEmpty()) {
+					emit self->streamError(QString::fromStdString(streamId),
+							       QStringLiteral("Relay returned no feed link"));
+
+					return;
+				}
+
+				emit self->streamReady(QString::fromStdString(streamId), link);
+			});
 }
 
 void RelayConnectionHandler::stop() {
-	if (!m_network) {
+	if (!m_running) {
 		return;
 	}
 
-	QNetworkAccessManager *const network = m_network;
-	m_network = nullptr;
-	network->setParent(QCoreApplication::instance());
+	m_running = false;
+	++m_generation;
 
-	if (m_startReply) {
-		m_startReply = nullptr;
+	if (m_startPending) {
+		m_startPending = false;
 
 		return;
 	}
 
 	if (m_feedCreated) {
 		m_feedCreated = false;
-		QNetworkRequest request(m_feedUrl);
-		request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-		request.setRawHeader("Authorization", m_apiKey);
-		request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-		request.setTransferTimeout(10000);
-		QNetworkReply *const reply = network->sendCustomRequest(request, "DELETE", m_requestBody);
-		connect(reply, &QNetworkReply::finished, network, &QObject::deleteLater);
-	} else {
-		network->deleteLater();
+		runRelayRequest(m_feedUrl, m_apiKey, true, m_requestBody);
 	}
 }
 
