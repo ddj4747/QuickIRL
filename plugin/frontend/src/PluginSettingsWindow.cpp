@@ -224,7 +224,8 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	rangeToolbarLayout->setSpacing(6);
 
 	m_hintLabel = new QLabel(
-		QStringLiteral("Click the slider track to add a split, drag handles to adjust, or right-click to remove."),
+		QStringLiteral(
+			"Click the slider track to add a split, drag handles to adjust, or right-click to remove."),
 		rangeGroup);
 	m_hintLabel->setWordWrap(true);
 
@@ -441,9 +442,9 @@ void PluginSettingsWindow::updateSceneSwitcherToggleButton() const {
 	if (m_sceneSwitcherEnabled) {
 		m_sceneSwitcherEnabledButton->setIcon(QIcon(QStringLiteral(":/res/images/streaming-active.svg")));
 	} else {
-		m_sceneSwitcherEnabledButton->setIcon(QIcon(
-			obs_frontend_is_theme_dark() ? QStringLiteral("theme:Dark/streaming-inactive.svg")
-						     : QStringLiteral(":/res/images/streaming-inactive.svg")));
+		m_sceneSwitcherEnabledButton->setIcon(
+			QIcon(obs_frontend_is_theme_dark() ? QStringLiteral("theme:Dark/streaming-inactive.svg")
+							   : QStringLiteral(":/res/images/streaming-inactive.svg")));
 	}
 }
 
@@ -484,8 +485,8 @@ void PluginSettingsWindow::refreshQuickIrlSources() {
 		return;
 	}
 
-	const QString targetSource =
-		!m_selectedSourceName.isEmpty() ? m_selectedSourceName : m_sourceComboBox->currentText();
+	const QString targetSource = !m_selectedSourceName.isEmpty() ? m_selectedSourceName
+								     : m_sourceComboBox->currentText();
 	const std::vector<std::string> names = PluginSource::sourceNames();
 
 	{
@@ -619,8 +620,8 @@ void PluginSettingsWindow::onPartitionSelectorValueChanged() {
 		const int min = index == 0 ? 0 : values.at(index - 1);
 		const int max = index == values.count() ? maxBitrate : values.at(index);
 
-		auto *card =
-			new PartitionSettingsWidget(m_partitionScrollContent, m_sourcePartitionSelector, index, min, max);
+		auto *card = new PartitionSettingsWidget(m_partitionScrollContent, m_sourcePartitionSelector, index,
+							 min, max);
 		m_partitionSettings.append(card);
 
 		connect(card, &PartitionSettingsWidget::onPartitionFocused, this,

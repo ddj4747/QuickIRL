@@ -734,8 +734,8 @@ void PluginSource::startFrameReceiver() {
 		return;
 	}
 
-	const std::optional<SrtReadSource> remote =
-		m_connectionHandler ? m_connectionHandler->remoteSrtSource() : std::nullopt;
+	const std::optional<SrtReadSource> remote = m_connectionHandler ? m_connectionHandler->remoteSrtSource()
+									: std::nullopt;
 
 	if (remote) {
 		obs_log(LOG_INFO, "reading relay stream from %s:%u as %s", remote->host.c_str(), remote->port,

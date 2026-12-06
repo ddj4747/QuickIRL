@@ -21,6 +21,7 @@ public:
 	virtual void start(const std::string &streamId, StreamProtocol protocol) = 0;
 	virtual void stop() = 0;
 	virtual uint16_t localSrtPort() const = 0;
+
 	virtual std::optional<SrtReadSource> remoteSrtSource() const { return std::nullopt; }
 
 signals:

@@ -235,10 +235,12 @@ void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 	int prevX = bar.left();
 
 	for (int i = 0; i < partitionCount; ++i) {
-		const int x = (i < values.count())
-				      ? std::clamp(m_slider->mapTo(this, QPoint(m_slider->pixelFromValue(values.at(i)), 0)).x(),
-						   bar.left(), bar.right() + 1)
-				      : (bar.right() + 1);
+		const int x =
+			(i < values.count())
+				? std::clamp(
+					  m_slider->mapTo(this, QPoint(m_slider->pixelFromValue(values.at(i)), 0)).x(),
+					  bar.left(), bar.right() + 1)
+				: (bar.right() + 1);
 		const int w = std::max(0, x - prevX);
 		const QRect segRect(prevX, bar.top(), w, bar.height());
 		const bool selected = (i == m_highlightedPartition);
@@ -275,10 +277,9 @@ void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 			const int fromVal = (i == 0) ? m_slider->getMinValue() : values.at(i - 1);
 			const int toVal = (i == values.count()) ? m_slider->getMaxValue() : values.at(i);
 
-			const QString sceneName =
-				(i < m_partitionScenes.count() && !m_partitionScenes.at(i).isEmpty())
-					? m_partitionScenes.at(i)
-					: QStringLiteral("Partition %1").arg(i + 1);
+			const QString sceneName = (i < m_partitionScenes.count() && !m_partitionScenes.at(i).isEmpty())
+							  ? m_partitionScenes.at(i)
+							  : QStringLiteral("Partition %1").arg(i + 1);
 
 			const QRect contentRect = segRect.adjusted(6, 6, -6, -6);
 
@@ -297,8 +298,8 @@ void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 				constexpr int kIconGap = 4;
 				const bool showIcon = !m_sceneIcon.isNull() && contentRect.width() >= 76;
 
-				const int textAvailW =
-					showIcon ? (contentRect.width() - kIconSize - kIconGap) : contentRect.width();
+				const int textAvailW = showIcon ? (contentRect.width() - kIconSize - kIconGap)
+								: contentRect.width();
 				const QString elidedTitle =
 					titleFm.elidedText(sceneName, Qt::ElideRight, std::max(0, textAvailW));
 				const int drawnTextW = titleFm.horizontalAdvance(elidedTitle);

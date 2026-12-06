@@ -192,7 +192,8 @@ void RelayConnectionHandler::sendStartRequest() {
 			}
 
 			self->m_feedCreated = true;
-			const QJsonObject result = QJsonDocument::fromJson(QByteArray::fromStdString(response.body)).object();
+			const QJsonObject result =
+				QJsonDocument::fromJson(QByteArray::fromStdString(response.body)).object();
 			const QString link = result.value(QStringLiteral("link")).toString();
 
 			if (link.isEmpty()) {
