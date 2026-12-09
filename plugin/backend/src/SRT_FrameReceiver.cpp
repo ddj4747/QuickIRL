@@ -269,7 +269,8 @@ bool SRT_FrameReceiver::configureHardwareDecoder(AVCodecContext *codecContext, c
 			deviceContext = av_buffer_ref(cached->second);
 		} else {
 			AVBufferRef *createdContext = nullptr;
-			const int ret = av_hwdevice_ctx_create(&createdContext, config->device_type, nullptr, nullptr, 0);
+			const int ret =
+				av_hwdevice_ctx_create(&createdContext, config->device_type, nullptr, nullptr, 0);
 			if (ret < 0) {
 				const char *deviceName = av_hwdevice_get_type_name(config->device_type);
 				char errorBuffer[AV_ERROR_MAX_STRING_SIZE] = {};
@@ -817,8 +818,8 @@ std::optional<uint64_t> SRT_FrameReceiver::computePresentationTimestamp(const AV
 				trackClock.anchorSysNs = nowNs;
 				candidate = static_cast<int64_t>(nowNs);
 			} else {
-				const int64_t trackCandidate = static_cast<int64_t>(trackClock.anchorSysNs) +
-							       (ptsNs - trackClock.anchorPtsNs);
+				const int64_t trackCandidate =
+					static_cast<int64_t>(trackClock.anchorSysNs) + (ptsNs - trackClock.anchorPtsNs);
 				if (std::llabs(trackCandidate - static_cast<int64_t>(nowNs)) <= c_maxClockDriftNs &&
 				    trackCandidate > 0) {
 					candidate = trackCandidate;
@@ -1054,7 +1055,8 @@ bool SRT_FrameReceiver::openAudioDecoder(const AVCodecParameters *parameters) {
 		return false;
 	}
 
-	const std::map<AVCodecID, const AVCodec *>::const_iterator selectedCodecIt = m_codecs.find(parameters->codec_id);
+	const std::map<AVCodecID, const AVCodec *>::const_iterator selectedCodecIt =
+		m_codecs.find(parameters->codec_id);
 	if (selectedCodecIt == m_codecs.end() || selectedCodecIt->second == nullptr) {
 		obs_log(LOG_WARNING, "SRT_FrameReceiver: unsupported audio codec id %d", parameters->codec_id);
 		return false;

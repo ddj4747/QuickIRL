@@ -555,7 +555,8 @@ void API_Endpoint::registerEndpoints() {
 
 		const bool hasWatchKey = waitMs > 0 && req.has_param("streamKey");
 		const std::string watchStreamKey = hasWatchKey ? req.get_param_value("streamKey") : std::string{};
-		const std::string knownParam = req.has_param("knownAvailable") ? req.get_param_value("knownAvailable") : "";
+		const std::string knownParam = req.has_param("knownAvailable") ? req.get_param_value("knownAvailable")
+									       : "";
 		const bool knownAvailable = knownParam == "1" || knownParam == "true";
 
 		QJsonArray feeds;

@@ -320,10 +320,9 @@ bool PluginSource::readSettings(obs_data_t *settings, PluginSource *source) {
 	source->m_protocol = protocolOpt.value();
 	source->m_streamId = streamId;
 	const int64_t configuredLatency = obs_data_get_int(settings, "SrtLatency");
-	source->m_srtLatencyMs = configuredLatency > 0
-					 ? std::clamp(static_cast<int>(configuredLatency), c_minSrtLatencyMs,
-						      c_maxSrtLatencyMs)
-					 : c_defaultSrtLatencyMs;
+	source->m_srtLatencyMs = configuredLatency > 0 ? std::clamp(static_cast<int>(configuredLatency),
+								    c_minSrtLatencyMs, c_maxSrtLatencyMs)
+						       : c_defaultSrtLatencyMs;
 	if (protocolOpt.value() == StreamProtocol::Pull) {
 		source->m_streamUrl = obs_data_get_string(settings, "StreamUrl");
 	}

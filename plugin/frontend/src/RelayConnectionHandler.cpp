@@ -298,9 +298,8 @@ void RelayConnectionHandler::startAvailabilityWatcher() {
 			query.addQueryItem(QStringLiteral("waitMs"), QString::number(c_longPollWaitMs));
 			pollUrl.setQuery(query);
 
-			const std::string requestTarget =
-				pollUrl.path(QUrl::FullyEncoded).toStdString() + "?" +
-				pollUrl.query(QUrl::FullyEncoded).toStdString();
+			const std::string requestTarget = pollUrl.path(QUrl::FullyEncoded).toStdString() + "?" +
+							  pollUrl.query(QUrl::FullyEncoded).toStdString();
 
 			const std::chrono::steady_clock::time_point startedAt = std::chrono::steady_clock::now();
 			const httplib::Result result = watcher->client.Get(requestTarget, headers);
