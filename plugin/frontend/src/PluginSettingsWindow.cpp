@@ -111,6 +111,14 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 
 		const bool available = PortForwarder::isForwardingPossible();
 		upnpButton->setEnabled(available);
+#ifdef __APPLE__
+		upnpUnavailable->setText(
+			PortForwarder::isLocalNetworkBlocked()
+				? QStringLiteral(
+					  "UPnP discovery is blocked by macOS Local Network privacy. Allow OBS under System Settings -> Privacy & Security -> Local Network (retrying automatically), or configure a relay server.")
+				: QStringLiteral(
+					  "UPnP is unavailable. Enable it on your router, allow Local Network access for OBS, or configure a relay server."));
+#endif
 		upnpUnavailable->setVisible(!available);
 
 		const bool hasSelection = obs_data_has_user_value(settings, "connectionMethod");

@@ -62,10 +62,18 @@ void UpnpConnectionHandler::start(const std::string &streamId, const StreamProto
 
 			if (!success || !PortForwarder::isForwardingPossible()) {
 				m_pending = 0;
-				emit streamError(
-					QString::fromStdString(m_streamId),
-					QStringLiteral(
-						"UPnP port forwarding failed. Enable UPnP on your router or configure a relay server in the plugin connection settings."));
+#ifdef __APPLE__
+				const QString message =
+					PortForwarder::isLocalNetworkBlocked()
+						? QStringLiteral(
+							  "UPnP discovery was blocked by macOS Local Network privacy settings. Allow OBS under System Settings -> Privacy & Security -> Local Network and click Retry Connection, or configure a relay server.")
+						: QStringLiteral(
+							  "UPnP port forwarding failed. Enable UPnP on your router, check macOS Local Network permission for OBS, or configure a relay server in the plugin connection settings.");
+#else
+				const QString message = QStringLiteral(
+					"UPnP port forwarding failed. Enable UPnP on your router or configure a relay server in the plugin connection settings.");
+#endif
+				emit streamError(QString::fromStdString(m_streamId), message);
 
 				return;
 			}

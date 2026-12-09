@@ -114,11 +114,16 @@ bool API_Endpoint::start() {
 	}
 
 	m_portForwarder = std::make_unique<PortForwarder>(getPort(), PortForwarder::Protocol::TCP);
-	PortForwarder::waitForInitialAvailabilityCheck();
+	QObject::connect(m_portForwarder.get(), &PortForwarder::availabilityChanged, m_portForwarder.get(),
+			 [this](const bool available) {
+				 if (available && m_portForwarder && !m_portForwarder->isForwarded()) {
+					 obs_log(LOG_INFO, "UPnP became available; forwarding API endpoint port %u.",
+						 getPort());
+					 m_portForwarder->forward();
+				 }
+			 });
 	if (PortForwarder::isForwardingPossible()) {
 		m_portForwarder->forward();
-	} else {
-		obs_log(LOG_INFO, "UPnP is unavailable; the API endpoint will not be forwarded.");
 	}
 
 	m_httpExited = false;
@@ -147,6 +152,8 @@ void API_Endpoint::stop() {
 
 		m_httpThread.join();
 	}
+
+	m_portForwarder.reset();
 }
 
 bool API_Endpoint::authorize(const httplib::Request &req, httplib::Response &res) const {

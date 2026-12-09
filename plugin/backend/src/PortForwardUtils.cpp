@@ -16,15 +16,18 @@
 std::mutex PortForwarder::s_availabilityMutex;
 std::condition_variable PortForwarder::s_availabilityCondition;
 std::atomic<bool> PortForwarder::s_forwardingAvailable{false};
+std::atomic<bool> PortForwarder::s_localNetworkBlocked{false};
 bool PortForwarder::s_initialAvailabilityChecked = false;
 size_t PortForwarder::s_instanceCount = 0;
 uint64_t PortForwarder::s_networkGeneration = 0;
+std::optional<PortForwarder::GatewayInfo> PortForwarder::s_cachedGateway;
 
 PortForwarder::PortForwarder(const uint16_t portNumber, const Protocol protocol)
 	: m_port(std::to_string(portNumber)),
 	  m_protocol(protocol == Protocol::TCP ? "TCP" : "UDP"),
 	  m_timer(new QTimer(this)),
-	  m_networkTimer(new QTimer(this)) {
+	  m_networkTimer(new QTimer(this)),
+	  m_availabilityRetryTimer(new QTimer(this)) {
 	connect(m_timer, &QTimer::timeout, this, [this]() {
 		if (!m_leaseRenewFuture.isFinished()) {
 			return;
@@ -33,10 +36,18 @@ PortForwarder::PortForwarder(const uint16_t portNumber, const Protocol protocol)
 		m_leaseRenewFuture = QtConcurrent::run([this]() { (void)tryRenewPortLeaseUPnP(); });
 	});
 
+	m_availabilityRetryTimer->setSingleShot(true);
+	connect(m_availabilityRetryTimer, &QTimer::timeout, this, [this]() {
+		if (!isForwardingPossible()) {
+			checkForwardingAvailability();
+		}
+	});
+
 	{
 		std::lock_guard<std::mutex> lock(s_availabilityMutex);
 		if (s_instanceCount++ == 0) {
 			s_forwardingAvailable.store(false);
+			s_localNetworkBlocked.store(false);
 			s_initialAvailabilityChecked = false;
 			startAvailabilityCheckLocked();
 		}
@@ -48,6 +59,7 @@ PortForwarder::PortForwarder(const uint16_t portNumber, const Protocol protocol)
 PortForwarder::~PortForwarder() {
 	m_timer->stop();
 	m_networkTimer->stop();
+	m_availabilityRetryTimer->stop();
 	m_forwardFuture.waitForFinished();
 	m_leaseRenewFuture.waitForFinished();
 	for (QFutureWatcher<void> *watcher : m_availabilityWatchers) {
@@ -65,7 +77,6 @@ PortForwarder::~PortForwarder() {
 	}
 
 	(void)tryClosePortUPnP();
-	FreeUPNPUrls(&m_urls);
 }
 
 void PortForwarder::forward() {
@@ -75,7 +86,9 @@ void PortForwarder::forward() {
 
 	m_forwardFuture = QtConcurrent::run([this]() {
 		waitForInitialAvailabilityCheck();
-		if (!isForwardingPossible() || !tryForwardPortUPnP()) {
+		// Always attempt discovery/forwarding even if the initial check failed (for example,
+		// after the user grants macOS Local Network permission and clicks Retry Connection).
+		if (!tryForwardPortUPnP()) {
 			QMetaObject::invokeMethod(
 				this,
 				[this]() {
@@ -86,14 +99,19 @@ void PortForwarder::forward() {
 			return;
 		}
 
+		s_forwardingAvailable.store(true);
+		s_localNetworkBlocked.store(false);
 		m_forwarded.store(true);
 		QMetaObject::invokeMethod(
 			this,
 			[this]() {
 				m_forwardInProgress.store(false);
+				m_availabilityRetryTimer->stop();
+				m_availabilityRetryDelay = RETRY_MIN_INTERVAL;
 				m_timer->setInterval(LEASE_RENEW_INTERVAL);
 				m_timer->start();
 
+				emit availabilityChanged(true);
 				emit onPortForwardFinished(true);
 			},
 			Qt::QueuedConnection);
@@ -128,6 +146,10 @@ uint16_t PortForwarder::getAvailablePort() {
 
 bool PortForwarder::isForwardingPossible() {
 	return s_forwardingAvailable.load();
+}
+
+bool PortForwarder::isLocalNetworkBlocked() {
+	return s_localNetworkBlocked.load();
 }
 
 void PortForwarder::waitForInitialAvailabilityCheck() {
@@ -174,12 +196,22 @@ void PortForwarder::checkNetworkInterfaces() {
 	}
 
 	m_networkInterfaces = interfaces;
+	m_availabilityRetryDelay = RETRY_MIN_INTERVAL;
 	checkForwardingAvailability();
 }
 
 void PortForwarder::checkForwardingAvailability() {
 	std::lock_guard<std::mutex> lock(s_availabilityMutex);
 	startAvailabilityCheckLocked();
+}
+
+void PortForwarder::scheduleUnavailableRetry() {
+	if (isForwardingPossible() || m_availabilityRetryTimer->isActive()) {
+		return;
+	}
+
+	m_availabilityRetryTimer->start(m_availabilityRetryDelay);
+	m_availabilityRetryDelay = std::min(m_availabilityRetryDelay * 2, RETRY_MAX_INTERVAL);
 }
 
 void PortForwarder::startAvailabilityCheckLocked() {
@@ -189,20 +221,36 @@ void PortForwarder::startAvailabilityCheckLocked() {
 	connect(watcher, &QFutureWatcher<void>::finished, this, [this, watcher]() {
 		m_availabilityWatchers.removeOne(watcher);
 		watcher->deleteLater();
+
+		const bool available = isForwardingPossible();
+		if (available) {
+			m_availabilityRetryTimer->stop();
+			m_availabilityRetryDelay = RETRY_MIN_INTERVAL;
+		} else {
+			scheduleUnavailableRetry();
+		}
+
+		emit availabilityChanged(available);
 	});
 	watcher->setFuture(QtConcurrent::run([generation]() {
-		UPNPUrls urls{};
-		IGDdatas data{};
-		std::string lanAddress;
-		const bool available = discoverGateway(urls, data, lanAddress);
-		if (available) {
-			FreeUPNPUrls(&urls);
-		}
+		GatewayInfo gateway;
+		int discoveryError = UPNPDISCOVER_SUCCESS;
+		const bool available = discoverGateway(gateway, &discoveryError);
 
 		{
 			std::lock_guard<std::mutex> lock(s_availabilityMutex);
 			if (generation == s_networkGeneration) {
 				s_forwardingAvailable.store(available);
+#ifdef __APPLE__
+				s_localNetworkBlocked.store(!available && discoveryError == UPNPDISCOVER_SOCKET_ERROR);
+#else
+				s_localNetworkBlocked.store(false);
+#endif
+				if (available) {
+					s_cachedGateway = gateway;
+				} else {
+					s_cachedGateway.reset();
+				}
 			}
 			s_initialAvailabilityChecked = true;
 		}
@@ -254,26 +302,39 @@ void PortForwarder::releaseUdpPort(const uint16_t port) {
 	s_reservedPorts.erase(port);
 }
 
-bool PortForwarder::tryForwardPortUPnP() {
-	if (!discoverGateway(m_urls, m_data, m_lanAddress)) {
-		return false;
-	}
+std::optional<PortForwarder::GatewayInfo> PortForwarder::cachedGateway() {
+	std::lock_guard<std::mutex> lock(s_availabilityMutex);
+	return s_cachedGateway;
+}
 
+void PortForwarder::cacheGateway(const GatewayInfo &gateway, const uint64_t generation) {
+	std::lock_guard<std::mutex> lock(s_availabilityMutex);
+	if (generation == s_networkGeneration) {
+		s_cachedGateway = gateway;
+	}
+}
+
+void PortForwarder::invalidateCachedGateway() {
+	std::lock_guard<std::mutex> lock(s_availabilityMutex);
+	s_cachedGateway.reset();
+}
+
+bool PortForwarder::tryForwardWithGateway(const GatewayInfo &gateway) {
 	static const std::string name = std::format("OBS_PLUGIN_{}_{}", PLUGIN_NAME, PLUGIN_VERSION);
 	static const std::string leaseDuration = std::to_string(LEASE_DURATION.count());
 
-	const int result = UPNP_AddPortMapping(m_urls.controlURL, m_data.first.servicetype, m_port.c_str(),
-					       m_port.c_str(), m_lanAddress.c_str(), name.c_str(), m_protocol.c_str(),
-					       nullptr, leaseDuration.c_str());
+	const int result = UPNP_AddPortMapping(gateway.controlUrl.c_str(), gateway.serviceType.c_str(), m_port.c_str(),
+					       m_port.c_str(), gateway.lanAddress.c_str(), name.c_str(),
+					       m_protocol.c_str(), nullptr, leaseDuration.c_str());
 
 	if (result != UPNPCOMMAND_SUCCESS) {
-		FreeUPNPUrls(&m_urls);
-		m_urls = {};
 		return false;
 	}
 
+	m_gateway = gateway;
+
 	char externalIPAddress[40] = {0};
-	if (UPNP_GetExternalIPAddress(m_urls.controlURL, m_data.first.servicetype, externalIPAddress) ==
+	if (UPNP_GetExternalIPAddress(m_gateway.controlUrl.c_str(), m_gateway.serviceType.c_str(), externalIPAddress) ==
 	    UPNPCOMMAND_SUCCESS) {
 		m_publicAddress = externalIPAddress;
 	}
@@ -281,15 +342,65 @@ bool PortForwarder::tryForwardPortUPnP() {
 	return true;
 }
 
-bool PortForwarder::discoverGateway(UPNPUrls &urls, IGDdatas &data, std::string &lanAddress) {
-	int error = 0;
+bool PortForwarder::tryForwardPortUPnP() {
+	if (const std::optional<GatewayInfo> cached = cachedGateway(); cached.has_value()) {
+		if (tryForwardWithGateway(*cached)) {
+			return true;
+		}
 
-	UPNPDev *devlist = upnpDiscover(2000, nullptr, nullptr, 0, 0, 2, &error);
-	if (!devlist) {
-		obs_log(LOG_INFO, "No UPnP device found or discovery error: %i", error);
+		invalidateCachedGateway();
+	}
+
+	uint64_t generation = 0;
+	{
+		std::lock_guard<std::mutex> lock(s_availabilityMutex);
+		generation = s_networkGeneration;
+	}
+
+	GatewayInfo discovered;
+	int discoveryError = UPNPDISCOVER_SUCCESS;
+	if (!discoverGateway(discovered, &discoveryError)) {
+#ifdef __APPLE__
+		if (discoveryError == UPNPDISCOVER_SOCKET_ERROR) {
+			s_localNetworkBlocked.store(true);
+		}
+#endif
 		return false;
 	}
 
+	if (!tryForwardWithGateway(discovered)) {
+		return false;
+	}
+
+	cacheGateway(discovered, generation);
+	return true;
+}
+
+bool PortForwarder::discoverGateway(GatewayInfo &gateway, int *discoveryError) {
+	int error = UPNPDISCOVER_SUCCESS;
+
+	UPNPDev *devlist = upnpDiscover(2000, nullptr, nullptr, 0, 0, 2, &error);
+	if (discoveryError) {
+		*discoveryError = error;
+	}
+
+	if (!devlist) {
+#ifdef __APPLE__
+		if (error == UPNPDISCOVER_SOCKET_ERROR) {
+			obs_log(LOG_INFO,
+				"UPnP discovery blocked (error %i); if macOS Local Network permission was just granted, discovery will retry automatically.",
+				error);
+		} else {
+			obs_log(LOG_INFO, "No UPnP device found or discovery error: %i", error);
+		}
+#else
+		obs_log(LOG_INFO, "No UPnP device found or discovery error: %i", error);
+#endif
+		return false;
+	}
+
+	UPNPUrls urls{};
+	IGDdatas data{};
 	char address[64] = {0};
 	const int status = UPNP_GetValidIGD(devlist, &urls, &data, address, sizeof(address));
 	freeUPNPDevlist(devlist);
@@ -297,33 +408,39 @@ bool PortForwarder::discoverGateway(UPNPUrls &urls, IGDdatas &data, std::string 
 		obs_log(LOG_INFO, "No valid Internet Gateway Device found.");
 		if (status != 0) {
 			FreeUPNPUrls(&urls);
-			urls = {};
 		}
 		return false;
 	}
 
-	lanAddress = address;
-	return true;
+	gateway.controlUrl = urls.controlURL ? urls.controlURL : "";
+	gateway.serviceType = data.first.servicetype;
+	gateway.lanAddress = address;
+	FreeUPNPUrls(&urls);
+	return !gateway.controlUrl.empty();
 }
 
 bool PortForwarder::tryClosePortUPnP() const {
-	if (!m_forwarded.load()) {
+	if (!m_forwarded.load() || m_gateway.controlUrl.empty()) {
 		return true;
 	}
 
-	const int result = UPNP_DeletePortMapping(m_urls.controlURL, m_data.first.servicetype, m_port.c_str(),
-						  m_protocol.c_str(), nullptr);
+	const int result = UPNP_DeletePortMapping(m_gateway.controlUrl.c_str(), m_gateway.serviceType.c_str(),
+						  m_port.c_str(), m_protocol.c_str(), nullptr);
 
 	return (result == UPNPCOMMAND_SUCCESS);
 }
 
 bool PortForwarder::tryRenewPortLeaseUPnP() const {
+	if (m_gateway.controlUrl.empty()) {
+		return false;
+	}
+
 	static const std::string name = std::format("{}_{}", PLUGIN_NAME, PLUGIN_VERSION);
 	static const std::string leaseDuration = std::to_string(LEASE_DURATION.count());
 
-	const int result = UPNP_AddPortMapping(m_urls.controlURL, m_data.first.servicetype, m_port.c_str(),
-					       m_port.c_str(), m_lanAddress.c_str(), name.c_str(), m_protocol.c_str(),
-					       nullptr, leaseDuration.c_str());
+	const int result = UPNP_AddPortMapping(m_gateway.controlUrl.c_str(), m_gateway.serviceType.c_str(),
+					       m_port.c_str(), m_port.c_str(), m_gateway.lanAddress.c_str(),
+					       name.c_str(), m_protocol.c_str(), nullptr, leaseDuration.c_str());
 
 	return (result == UPNPCOMMAND_SUCCESS);
 }
