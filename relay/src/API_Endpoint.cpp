@@ -17,7 +17,9 @@
 #include <QSaveFile>
 #include <QStringList>
 #include <QUrl>
+#include <algorithm>
 #include <array>
+#include <chrono>
 
 bool API_Endpoint::readAccessKey(const QString &path, QString &key, QString &error) {
 	QFile file(path);
@@ -105,6 +107,10 @@ bool API_Endpoint::start(const std::filesystem::path &configDirectory, const Rel
 	}
 
 	m_config = config;
+	{
+		const std::lock_guard<std::mutex> lock(m_feedsMutex);
+		m_stopping = false;
+	}
 
 	const QString configuredHost = qEnvironmentVariable("RELAY_PUBLIC_HOST").trimmed();
 	m_publicHost.clear();
@@ -317,20 +323,32 @@ void API_Endpoint::startFeed(const std::string &protocol, const std::string &str
 		}
 	});
 	QObject::connect(context, &FeedContext::error, context, [this, streamKey](const QString &message) {
-		const std::lock_guard<std::mutex> lock(m_feedsMutex);
-		const std::map<std::string, FeedInfo>::iterator feed = m_feeds.find(streamKey);
+		{
+			const std::lock_guard<std::mutex> lock(m_feedsMutex);
+			const std::map<std::string, FeedInfo>::iterator feed = m_feeds.find(streamKey);
 
-		if (feed != m_feeds.end()) {
-			feed->second.status = "failed";
-			feed->second.error = message.toStdString();
+			if (feed != m_feeds.end()) {
+				feed->second.status = "failed";
+				feed->second.error = message.toStdString();
+			}
 		}
+
+		m_feedsCondition.notify_all();
 	});
 	const auto setAvailable = [this, streamKey](const bool available) {
-		const std::lock_guard<std::mutex> lock(m_feedsMutex);
-		const std::map<std::string, FeedInfo>::iterator feed = m_feeds.find(streamKey);
+		bool changed = false;
+		{
+			const std::lock_guard<std::mutex> lock(m_feedsMutex);
+			const std::map<std::string, FeedInfo>::iterator feed = m_feeds.find(streamKey);
 
-		if (feed != m_feeds.end()) {
-			feed->second.available = available;
+			if (feed != m_feeds.end() && feed->second.available != available) {
+				feed->second.available = available;
+				changed = true;
+			}
+		}
+
+		if (changed) {
+			m_feedsCondition.notify_all();
 		}
 	};
 	QObject::connect(context, &FeedContext::available, context, [setAvailable] { setAvailable(true); });
@@ -341,6 +359,7 @@ void API_Endpoint::startFeed(const std::string &protocol, const std::string &str
 			m_feeds.erase(streamKey);
 		}
 
+		m_feedsCondition.notify_all();
 		m_contexts.erase(streamKey);
 		context->deleteLater();
 	});
@@ -524,23 +543,57 @@ void API_Endpoint::registerEndpoints() {
 			return;
 		}
 
+		constexpr int c_maxWaitMs = 25000;
+		int waitMs = 0;
+		if (req.has_param("waitMs")) {
+			try {
+				waitMs = std::clamp(std::stoi(req.get_param_value("waitMs")), 0, c_maxWaitMs);
+			} catch (...) {
+				waitMs = 0;
+			}
+		}
+
+		const bool hasWatchKey = waitMs > 0 && req.has_param("streamKey");
+		const std::string watchStreamKey = hasWatchKey ? req.get_param_value("streamKey") : std::string{};
+		const std::string knownParam = req.has_param("knownAvailable") ? req.get_param_value("knownAvailable") : "";
+		const bool knownAvailable = knownParam == "1" || knownParam == "true";
+
 		QJsonArray feeds;
 		{
-			const std::lock_guard<std::mutex> lock(m_feedsMutex);
+			std::unique_lock<std::mutex> lock(m_feedsMutex);
 
-			for (const auto &[streamKey, feed] : m_feeds) {
-				QJsonObject entry;
-				entry.insert(QStringLiteral("protocol"), QString::fromStdString(feed.protocol));
-				entry.insert(QStringLiteral("streamKey"), QString::fromStdString(streamKey));
-				entry.insert(QStringLiteral("status"), QString::fromStdString(feed.status));
-				entry.insert(QStringLiteral("link"), QString::fromStdString(feed.link));
-				entry.insert(QStringLiteral("available"), feed.available);
+			if (hasWatchKey) {
+				m_feedsCondition.wait_for(lock, std::chrono::milliseconds(waitMs), [&]() {
+					if (m_stopping) {
+						return true;
+					}
+
+					const std::map<std::string, FeedInfo>::const_iterator feed =
+						m_feeds.find(watchStreamKey);
+					if (feed == m_feeds.end()) {
+						return true;
+					}
+
+					return feed->second.available != knownAvailable ||
+					       feed->second.status == "failed";
+				});
+			}
+
+			for (const std::pair<const std::string, FeedInfo> &entry : m_feeds) {
+				const std::string &streamKey = entry.first;
+				const FeedInfo &feed = entry.second;
+				QJsonObject entryObject;
+				entryObject.insert(QStringLiteral("protocol"), QString::fromStdString(feed.protocol));
+				entryObject.insert(QStringLiteral("streamKey"), QString::fromStdString(streamKey));
+				entryObject.insert(QStringLiteral("status"), QString::fromStdString(feed.status));
+				entryObject.insert(QStringLiteral("link"), QString::fromStdString(feed.link));
+				entryObject.insert(QStringLiteral("available"), feed.available);
 
 				if (!feed.error.empty()) {
-					entry.insert(QStringLiteral("error"), QString::fromStdString(feed.error));
+					entryObject.insert(QStringLiteral("error"), QString::fromStdString(feed.error));
 				}
 
-				feeds.append(entry);
+				feeds.append(entryObject);
 			}
 		}
 
@@ -576,6 +629,12 @@ bool API_Endpoint::authorizeKey(const httplib::Request &req, httplib::Response &
 }
 
 void API_Endpoint::stop() {
+	{
+		const std::lock_guard<std::mutex> lock(m_feedsMutex);
+		m_stopping = true;
+	}
+	m_feedsCondition.notify_all();
+
 	if (m_obsControl) {
 		m_obsControl->stop();
 		m_obsControl.reset();
