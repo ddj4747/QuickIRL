@@ -4,6 +4,7 @@
 bool MediaMtxConfig::write(const QString &path, const RelayConfig &config, QString &error) {
 	const QString contents =
 		QStringLiteral("api: yes\napiAddress: 127.0.0.1:%1\n"
+			       "readTimeout: 20s\nwriteTimeout: 20s\n"
 			       "hls: no\n"
 			       "srt: yes\nsrtAddress: 0.0.0.0:%2\n"
 			       "rtsp: yes\nrtspAddress: :%3\nrtpAddress: :%4\nrtcpAddress: :%5\n"

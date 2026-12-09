@@ -138,9 +138,6 @@ std::vector<std::pair<std::string, uint64_t>> PluginSource::getBitrates() {
 }
 
 PluginSource::PluginSource(obs_data_t *settings, obs_source_t *source) : m_source(source) {
-	// Frames are stamped with wall-clock time at decode, so disable OBS's async frame queue buffering.
-	obs_source_set_async_unbuffered(m_source, true);
-
 	for (const AVCodecID codecId : c_videoCodecs) {
 		m_decoderInfos.emplace(codecId, findDecoders(codecId));
 	}

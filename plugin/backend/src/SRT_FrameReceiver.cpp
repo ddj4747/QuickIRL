@@ -713,9 +713,8 @@ bool SRT_FrameReceiver::openVideoDecoder(const AVCodecParameters *parameters) {
 		}
 
 		codecContext->max_pixels = c_maxPixels;
-		// Slice threading avoids multi-frame pipeline buffering while low_delay outputs frames immediately.
+		// Slice threading avoids multi-frame pipeline buffering without breaking DPB reordering.
 		codecContext->thread_type = FF_THREAD_SLICE;
-		codecContext->flags |= AV_CODEC_FLAG_LOW_DELAY;
 		if (enableHardware) {
 			(void)configureHardwareDecoder(codecContext.get(), codec);
 		} else {
@@ -873,14 +872,14 @@ bool SRT_FrameReceiver::openStream() {
 
 	if (m_transport == Transport::RTSP) {
 		av_dict_set(&options, "rtsp_transport", "tcp", 0);
-		av_dict_set(&options, "timeout", "10000000", 0);
+		av_dict_set(&options, "timeout", "20000000", 0);
 		av_dict_set(&options, "fpsprobesize", "0", 0);
 		url = std::format("rtsp://{}:{}/{}", host, m_port, m_streamID);
 	} else {
 		// SRT from MediaMTX and go-irl always carries MPEG-TS; specifying the format skips
 		// container probing and lets PAT/PMT open decoders without waiting for find_stream_info.
 		inputFormat = av_find_input_format("mpegts");
-		const char *const srtLatencyUs = isLoopbackHost(m_host) ? "20000" : "80000";
+		const char *const srtLatencyUs = isLoopbackHost(m_host) ? "20000" : "250000";
 		av_dict_set(&options, "mode", "caller", 0);
 		av_dict_set(&options, "connect_timeout", "5000", 0);
 		av_dict_set(&options, "listen_timeout", "5000000", 0);
