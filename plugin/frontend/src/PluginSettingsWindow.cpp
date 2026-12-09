@@ -314,7 +314,7 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	m_sceneSwitcherSaveTimer->setInterval(200);
 	connect(m_sceneSwitcherSaveTimer, &QTimer::timeout, this, &PluginSettingsWindow::saveSceneSwitcherSettings);
 
-	m_sceneSwitcherTimer->setInterval(500);
+	m_sceneSwitcherTimer->setInterval(200);
 	connect(m_sceneSwitcherTimer, &QTimer::timeout, this, &PluginSettingsWindow::evaluateSceneSwitcher);
 
 	connect(m_sceneSwitcherEnabledButton, &QPushButton::toggled, this,

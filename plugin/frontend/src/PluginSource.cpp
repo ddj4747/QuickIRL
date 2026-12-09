@@ -138,6 +138,9 @@ std::vector<std::pair<std::string, uint64_t>> PluginSource::getBitrates() {
 }
 
 PluginSource::PluginSource(obs_data_t *settings, obs_source_t *source) : m_source(source) {
+	// Frames are stamped with wall-clock time at decode, so disable OBS's async frame queue buffering.
+	obs_source_set_async_unbuffered(m_source, true);
+
 	for (const AVCodecID codecId : c_videoCodecs) {
 		m_decoderInfos.emplace(codecId, findDecoders(codecId));
 	}
@@ -319,6 +322,11 @@ bool PluginSource::readSettings(obs_data_t *settings, PluginSource *source) {
 
 	source->m_protocol = protocolOpt.value();
 	source->m_streamId = streamId;
+	const int64_t configuredLatency = obs_data_get_int(settings, "SrtLatency");
+	source->m_srtLatencyMs = configuredLatency > 0
+					 ? std::clamp(static_cast<int>(configuredLatency), c_minSrtLatencyMs,
+						      c_maxSrtLatencyMs)
+					 : c_defaultSrtLatencyMs;
 	if (protocolOpt.value() == StreamProtocol::Pull) {
 		source->m_streamUrl = obs_data_get_string(settings, "StreamUrl");
 	}
@@ -689,7 +697,7 @@ QString PluginSource::connectionLink(const QString &scheme) const {
 
 	const char *sourceName = obs_source_get_name(m_source);
 	return obs_helpers::makeLarixLink(QString::fromUtf8(sourceName ? sourceName : ""), url, srtStreamId,
-					  c_larixSrtLatencyMs, scheme);
+					  m_srtLatencyMs, c_qrKeyframeIntervalSec, scheme);
 }
 
 QString PluginSource::moblinLink() const {
@@ -703,9 +711,15 @@ QString PluginSource::moblinLink() const {
 	stream["name"] = QString::fromUtf8(sourceName ? sourceName : "");
 	stream["url"] = url;
 	stream["selected"] = true;
+
+	QJsonObject video;
+	video["maxKeyFrameInterval"] = c_qrKeyframeIntervalSec;
+	video["bFrames"] = false;
+	stream["video"] = video;
+
 	if (m_protocol == StreamProtocol::SRT || m_protocol == StreamProtocol::SRTLA) {
 		QJsonObject srt;
-		srt["latency"] = c_larixSrtLatencyMs;
+		srt["latency"] = m_srtLatencyMs;
 		stream["srt"] = srt;
 	}
 
@@ -751,9 +765,12 @@ void PluginSource::startFrameReceiver() {
 		obs_log(LOG_INFO, "reading SRTLA from 127.0.0.1:%u as %s-client", port, m_streamId.c_str());
 		m_frameReceiver = new SRT_FrameReceiver(port, std::format("{}-client", m_streamId), m_selectedCodecs);
 	} else {
-		const std::string mediaPath = m_protocol == StreamProtocol::RTMP ? std::format("app/{}", m_streamId)
-										 : m_streamId;
-		m_frameReceiver = new SRT_FrameReceiver(c_srtPort, std::format("read:{}", mediaPath), m_selectedCodecs);
+		const QString mediaPath = m_protocol == StreamProtocol::RTMP
+						  ? QStringLiteral("app/") + obs_helpers::fromStdString(m_streamId)
+						  : obs_helpers::fromStdString(m_streamId);
+		const std::string encodedPath = QUrl::toPercentEncoding(mediaPath, "/").toStdString();
+		m_frameReceiver = new SRT_FrameReceiver(c_rtspPort, encodedPath, m_selectedCodecs, "127.0.0.1",
+							SRT_FrameReceiver::Transport::RTSP);
 	}
 
 	m_frameReceiver->connectReceiver(
@@ -897,6 +914,7 @@ obs_properties_t *PluginSource::OnGetProperties(void *data) {
 	obs_property_list_add_string(protocolList, "Stream Pull", "Pull");
 
 	obs_properties_t *advanced = obs_properties_create();
+	obs_properties_add_int(advanced, "SrtLatency", "SRT Latency (ms)", c_minSrtLatencyMs, c_maxSrtLatencyMs, 50);
 
 	obs_properties_t *videoCodecs = obs_properties_create();
 	for (const AVCodecID codecId : c_videoCodecs) {
@@ -941,6 +959,7 @@ void PluginSource::OnGetDefaults(obs_data_t *settings) {
 	obs_data_set_default_string(settings, "Protocol", "SRTLA");
 	obs_data_set_default_string(settings, "StreamId", generateStreamId().c_str());
 	obs_data_set_default_string(settings, "StreamUrl", "");
+	obs_data_set_default_int(settings, "SrtLatency", c_defaultSrtLatencyMs);
 }
 
 void PluginSource::OnUpdate(void *data, obs_data_t *settings) {
@@ -948,6 +967,7 @@ void PluginSource::OnUpdate(void *data, obs_data_t *settings) {
 	const StreamProtocol previousProtocol = source->m_protocol;
 	const std::string previousStreamId = source->m_streamId;
 	const std::string previousUrl = source->m_streamUrl;
+	const int previousSrtLatencyMs = source->m_srtLatencyMs;
 	const std::map<AVCodecID, const AVCodec *> previousCodecs = source->m_selectedCodecs;
 
 	if (!readSettings(settings, source)) {
@@ -962,6 +982,9 @@ void PluginSource::OnUpdate(void *data, obs_data_t *settings) {
 	if (source->m_protocol == previousProtocol && source->m_streamId == previousStreamId &&
 	    source->m_selectedCodecs == previousCodecs &&
 	    (source->m_protocol != StreamProtocol::Pull || newUrl == previousUrl)) {
+		if (source->m_srtLatencyMs != previousSrtLatencyMs) {
+			source->scheduleAppQrCodes(source->m_protocol != StreamProtocol::Pull);
+		}
 		return;
 	}
 

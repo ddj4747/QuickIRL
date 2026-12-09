@@ -15,7 +15,7 @@
 namespace obs_helpers {
 
 QString makeLarixLink(const QString &name, const QString &url, const QString &streamId, const int latencyMs,
-		      const QString &scheme) {
+		      const int keyframeIntervalSec, const QString &scheme) {
 	const QString encodedName = QUrl::toPercentEncoding(name);
 	const QString encodedUrl = QUrl::toPercentEncoding(url);
 	QString link =
@@ -25,6 +25,10 @@ QString makeLarixLink(const QString &name, const QString &url, const QString &st
 		const QString encodedStreamId = QUrl::toPercentEncoding(streamId);
 		link += QStringLiteral("&conn[][srtstreamid]=%1&conn[][srtlatency]=%2")
 				.arg(encodedStreamId, QString::number(latencyMs));
+	}
+
+	if (keyframeIntervalSec > 0) {
+		link += QStringLiteral("&enc[vid][keyframe]=%1").arg(QString::number(keyframeIntervalSec));
 	}
 
 	return link;
