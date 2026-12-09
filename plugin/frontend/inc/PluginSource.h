@@ -96,8 +96,11 @@ private:
 	NO_DISCARD QString moblinLink() const;
 	NO_DISCARD QString connectionLink(const QString &scheme) const;
 
-	static constexpr uint16_t c_srtPort = 8890;
-	static constexpr int c_larixSrtLatencyMs = 2000;
+	static constexpr uint16_t c_rtspPort = 8554;
+	static constexpr int c_defaultSrtLatencyMs = 1000;
+	static constexpr int c_minSrtLatencyMs = 100;
+	static constexpr int c_maxSrtLatencyMs = 5000;
+	static constexpr int c_qrKeyframeIntervalSec = 2;
 	static constexpr const char *c_qrNamePrefix = "pluginSourceQr";
 
 	static void deleteOnOwningThread(QObject *object);
@@ -120,6 +123,7 @@ private:
 	bool m_running{false};
 	std::string m_streamId;
 	std::string m_streamUrl;
+	int m_srtLatencyMs{c_defaultSrtLatencyMs};
 	QString m_connectionError;
 	mutable std::mutex m_connectionErrorMutex;
 	StreamProtocol m_protocol{};

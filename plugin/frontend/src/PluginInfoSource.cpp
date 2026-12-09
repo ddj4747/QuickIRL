@@ -2,7 +2,7 @@
 #include <PluginSource.h>
 
 #include <QByteArray>
-#include <graphics/image-file.h>
+#include <QImage>
 #include <algorithm>
 #include <format>
 #include <optional>
@@ -127,23 +127,26 @@ void PluginInfoSource::loadIcon() {
 			return;
 		}
 
-		gs_image_file4 image{};
-		gs_image_file4_init(&image, path, GS_IMAGE_ALPHA_STRAIGHT);
+		const QImage loaded(QString::fromUtf8(path));
 		bfree(path);
 
-		gs_image_file_t &source = image.image3.image2.image;
-		const size_t byteCount = static_cast<size_t>(source.cx) * source.cy * 4;
-		if (!source.loaded || source.format != GS_RGBA || !source.texture_data || source.cx == 0 ||
-		    source.cy == 0) {
+		if (loaded.isNull() || loaded.width() <= 0 || loaded.height() <= 0) {
 			obs_log(LOG_WARNING, "Failed to read quality icon %s", fileName.c_str());
-			gs_image_file4_free(&image);
 			return;
 		}
 
-		m_iconMasks[level].cx = source.cx;
-		m_iconMasks[level].cy = source.cy;
-		m_iconMasks[level].pixels.assign(source.texture_data, source.texture_data + byteCount);
-		gs_image_file4_free(&image);
+		const QImage rgba = loaded.convertToFormat(QImage::Format_RGBA8888);
+		const uint32_t width = static_cast<uint32_t>(rgba.width());
+		const uint32_t height = static_cast<uint32_t>(rgba.height());
+		const size_t rowBytes = static_cast<size_t>(width) * 4;
+
+		m_iconMasks[level].cx = width;
+		m_iconMasks[level].cy = height;
+		m_iconMasks[level].pixels.resize(rowBytes * height);
+		for (uint32_t row = 0; row < height; ++row) {
+			const uint8_t *const scanLine = rgba.constScanLine(static_cast<int>(row));
+			std::copy_n(scanLine, rowBytes, m_iconMasks[level].pixels.data() + (rowBytes * row));
+		}
 	}
 
 	char *effectPath = obs_module_file("bitrate-icon.effect");

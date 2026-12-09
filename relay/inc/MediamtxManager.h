@@ -1,6 +1,7 @@
 #pragma once
 
 #include <RelayConfig.h>
+#include <QByteArray>
 #include <QObject>
 #include <QProcess>
 #include <QString>
@@ -60,6 +61,9 @@ private:
 	void onProcessStarted();
 	void onProcessErrorOccurred(QProcess::ProcessError error);
 	void onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
+	void readProcessOutput();
+	void handleOutputLine(const QByteArray &line);
+	void setInputAvailability(const std::string &streamId, bool available);
 	void addInputWhenReady(const std::string &streamId, StreamProtocol protocol, const std::string &ip);
 	void flushPendingInputs();
 	void terminateProcess();
@@ -71,10 +75,14 @@ private:
 	QString m_configPath;
 	const RelayConfig m_config;
 	QProcess *m_process{nullptr};
+	QByteArray m_stdoutBuffer;
 	QNetworkAccessManager *m_networkAccessManager{nullptr};
 	std::deque<PendingInput> m_pendingInputs;
 	std::map<std::string, std::pair<StreamProtocol, bool>> m_inputs;
 	QTimer *m_inputStatusTimer{nullptr};
+	uint64_t m_statusPollGeneration{0};
+	bool m_statusPollPending{false};
+	bool m_statusPollDirty{false};
 	bool m_stopRequested{false};
 	bool m_apiReady{false};
 };

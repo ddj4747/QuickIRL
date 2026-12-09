@@ -3,6 +3,7 @@
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #include <httplib/httplib.h>
 
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -66,5 +67,7 @@ private:
 	RelayConfig m_config;
 	std::map<std::string, FeedContext *> m_contexts;
 	std::mutex m_feedsMutex;
+	std::condition_variable m_feedsCondition;
+	bool m_stopping{false};
 	std::map<std::string, FeedInfo> m_feeds;
 };

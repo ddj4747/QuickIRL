@@ -11,10 +11,15 @@
 #include <QRegularExpression>
 #include <QThreadPool>
 #include <QTimer>
+#include <QUrlQuery>
 #include <httplib/httplib.h>
 #include <magic_enum/magic_enum.hpp>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
+#include <thread>
 
 namespace {
 enum class RelayMethod { Get, Post, Delete };
@@ -25,19 +30,30 @@ struct RelayResponse {
 	std::string error;
 };
 
+constexpr int c_longPollWaitMs = 25000;
+constexpr std::chrono::milliseconds c_fallbackPollInterval(250);
+constexpr std::chrono::milliseconds c_fastResponseThreshold(200);
+
+std::string relayOrigin(const QUrl &url) {
+	return url.adjusted(QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment | QUrl::RemoveUserInfo)
+		.toString()
+		.toStdString();
+}
+
+void configureRelayClient(httplib::Client &client, const std::chrono::seconds readTimeout) {
+	client.enable_server_certificate_verification(false);
+	client.enable_server_hostname_verification(false);
+	client.set_tcp_nodelay(true);
+	client.set_connection_timeout(std::chrono::seconds(10));
+	client.set_read_timeout(readTimeout);
+	client.set_write_timeout(std::chrono::seconds(10));
+}
+
 // OBS ships Qt without TLS backends, so QNetworkAccessManager cannot do HTTPS there.
 RelayResponse sendRelayRequest(const QUrl &url, const QByteArray &apiKey, const RelayMethod method,
 			       const QByteArray &body) {
-	const std::string origin =
-		url.adjusted(QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment | QUrl::RemoveUserInfo)
-			.toString()
-			.toStdString();
-	httplib::Client client(origin);
-	client.enable_server_certificate_verification(false);
-	client.enable_server_hostname_verification(false);
-	client.set_connection_timeout(std::chrono::seconds(10));
-	client.set_read_timeout(std::chrono::seconds(10));
-	client.set_write_timeout(std::chrono::seconds(10));
+	httplib::Client client(relayOrigin(url));
+	configureRelayClient(client, std::chrono::seconds(10));
 
 	const httplib::Headers headers{{"Authorization", apiKey.toStdString()}};
 	const std::string path = url.path(QUrl::FullyEncoded).toStdString();
@@ -76,6 +92,40 @@ void runRelayRequest(const QUrl &url, const QByteArray &apiKey, const RelayMetho
 	});
 }
 } // namespace
+
+struct RelayConnectionHandler::AvailabilityWatcher {
+	httplib::Client client;
+	std::mutex sleepMutex;
+	std::condition_variable sleepCondition;
+	std::atomic<bool> stopping{false};
+	std::jthread thread;
+
+	explicit AvailabilityWatcher(const QUrl &feedUrl) : client(relayOrigin(feedUrl)) {
+		configureRelayClient(client, std::chrono::seconds(30));
+		client.set_keep_alive(true);
+	}
+
+	~AvailabilityWatcher() { stop(); }
+
+	void stop() {
+		if (stopping.exchange(true)) {
+			return;
+		}
+
+		client.stop();
+		sleepCondition.notify_all();
+		if (thread.joinable()) {
+			thread.join();
+		}
+	}
+
+	void waitBeforeNextRequest(const std::chrono::milliseconds delay) {
+		std::unique_lock<std::mutex> lock(sleepMutex);
+		sleepCondition.wait_for(lock, delay, [this]() { return stopping.load(); });
+	}
+};
+
+RelayConnectionHandler::RelayConnectionHandler(QObject *parent) : ConnectionHandler(parent) {}
 
 RelayConnectionHandler::~RelayConnectionHandler() {
 	stop();
@@ -129,6 +179,7 @@ void RelayConnectionHandler::start(const std::string &streamId, const StreamProt
 	body.insert(QStringLiteral("streamKey"), QString::fromStdString(streamId));
 	m_requestBody = QJsonDocument(body).toJson(QJsonDocument::Compact);
 
+	stopAvailabilityWatcher();
 	++m_generation;
 	m_running = true;
 	m_streamId = streamId;
@@ -218,56 +269,88 @@ void RelayConnectionHandler::sendStartRequest() {
 			emit self->streamReady(QString::fromStdString(streamId), link);
 
 			if (self->m_readSource) {
-				if (!self->m_pollTimer) {
-					self->m_pollTimer = new QTimer(self);
-					self->m_pollTimer->setInterval(1000);
-					connect(self->m_pollTimer, &QTimer::timeout, self,
-						&RelayConnectionHandler::pollAvailability);
-				}
-
-				self->m_pollTimer->start();
-				self->pollAvailability();
+				self->startAvailabilityWatcher();
 			}
 		});
 }
 
-void RelayConnectionHandler::pollAvailability() {
-	if (!m_running || !m_feedCreated || m_pollPending) {
-		return;
-	}
+void RelayConnectionHandler::startAvailabilityWatcher() {
+	stopAvailabilityWatcher();
 
-	m_pollPending = true;
+	m_availabilityWatcher = std::make_unique<AvailabilityWatcher>(m_feedUrl);
+	AvailabilityWatcher *const watcher = m_availabilityWatcher.get();
 	const QPointer<RelayConnectionHandler> self(this);
 	const uint64_t generation = m_generation;
+	const QUrl feedUrl = m_feedUrl;
+	const std::string authHeader = m_apiKey.toStdString();
 	const QString streamKey = QString::fromStdString(m_streamId);
 
-	runRelayRequest(m_feedUrl, m_apiKey, RelayMethod::Get, {},
-			[self, generation, streamKey](const RelayResponse &response) {
-				if (!self) {
-					return;
+	watcher->thread = std::jthread([watcher, self, generation, feedUrl, authHeader, streamKey]() {
+		const httplib::Headers headers{{"Authorization", authHeader}};
+		bool knownAvailable = false;
+
+		while (!watcher->stopping.load()) {
+			QUrl pollUrl(feedUrl);
+			QUrlQuery query;
+			query.addQueryItem(QStringLiteral("streamKey"), streamKey);
+			query.addQueryItem(QStringLiteral("knownAvailable"),
+					   knownAvailable ? QStringLiteral("1") : QStringLiteral("0"));
+			query.addQueryItem(QStringLiteral("waitMs"), QString::number(c_longPollWaitMs));
+			pollUrl.setQuery(query);
+
+			const std::string requestTarget =
+				pollUrl.path(QUrl::FullyEncoded).toStdString() + "?" +
+				pollUrl.query(QUrl::FullyEncoded).toStdString();
+
+			const std::chrono::steady_clock::time_point startedAt = std::chrono::steady_clock::now();
+			const httplib::Result result = watcher->client.Get(requestTarget, headers);
+			const std::chrono::milliseconds elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - startedAt);
+
+			if (watcher->stopping.load()) {
+				break;
+			}
+
+			if (!result || result->status != 200) {
+				watcher->waitBeforeNextRequest(c_fallbackPollInterval);
+				continue;
+			}
+
+			bool available = false;
+			const QJsonArray feeds =
+				QJsonDocument::fromJson(QByteArray::fromStdString(result->body)).array();
+
+			for (const QJsonValue feed : feeds) {
+				const QJsonObject entry = feed.toObject();
+
+				if (entry.value(QStringLiteral("streamKey")).toString() == streamKey) {
+					available = entry.value(QStringLiteral("available")).toBool();
+					break;
 				}
+			}
 
-				self->m_pollPending = false;
+			const bool changed = available != knownAvailable;
+			knownAvailable = available;
 
-				if (!self->m_running || self->m_generation != generation || response.status != 200) {
-					return;
-				}
+			if (changed) {
+				QMetaObject::invokeMethod(
+					QCoreApplication::instance(),
+					[self, generation, available]() {
+						if (self && self->m_running && self->m_generation == generation) {
+							self->setAvailable(available);
+						}
+					},
+					Qt::QueuedConnection);
+			} else if (elapsed < c_fastResponseThreshold) {
+				// Older relays ignore waitMs and answer immediately; space retries to avoid spinning.
+				watcher->waitBeforeNextRequest(c_fallbackPollInterval);
+			}
+		}
+	});
+}
 
-				bool available = false;
-				const QJsonArray feeds =
-					QJsonDocument::fromJson(QByteArray::fromStdString(response.body)).array();
-
-				for (const QJsonValue &feed : feeds) {
-					const QJsonObject entry = feed.toObject();
-
-					if (entry.value(QStringLiteral("streamKey")).toString() == streamKey) {
-						available = entry.value(QStringLiteral("available")).toBool();
-						break;
-					}
-				}
-
-				self->setAvailable(available);
-			});
+void RelayConnectionHandler::stopAvailabilityWatcher() {
+	m_availabilityWatcher.reset();
 }
 
 void RelayConnectionHandler::setAvailable(const bool available) {
@@ -293,10 +376,7 @@ void RelayConnectionHandler::stop() {
 	m_running = false;
 	++m_generation;
 
-	if (m_pollTimer) {
-		m_pollTimer->stop();
-	}
-
+	stopAvailabilityWatcher();
 	m_available = false;
 
 	if (m_startPending) {

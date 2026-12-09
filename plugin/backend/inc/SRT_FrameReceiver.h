@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <obs-module.h>
@@ -108,6 +109,8 @@ struct ScaledBuffer {
 
 class SRT_FrameReceiver {
 public:
+	enum class Transport : uint8_t { SRT, RTSP };
+
 	SRT_FrameReceiver() = delete;
 	SRT_FrameReceiver(const SRT_FrameReceiver &) = delete;
 	SRT_FrameReceiver &operator=(const SRT_FrameReceiver &) = delete;
@@ -115,7 +118,7 @@ public:
 	SRT_FrameReceiver &operator=(SRT_FrameReceiver &&) = delete;
 
 	explicit SRT_FrameReceiver(uint16_t port, std::string streamID, std::map<AVCodecID, const AVCodec *> codecs,
-				   std::string host = "127.0.0.1");
+				   std::string host = "127.0.0.1", Transport transport = Transport::SRT);
 	~SRT_FrameReceiver();
 
 	void connectReceiver(std::function<void(obs_source_frame)> &&frameCallback,
@@ -127,23 +130,46 @@ public:
 	NO_DISCARD int videoCodec() const;
 
 private:
+	struct StreamClock {
+		bool anchored = false;
+		int64_t anchorPtsNs = 0;
+		uint64_t anchorSysNs = 0;
+
+		void reset() {
+			anchored = false;
+			anchorPtsNs = 0;
+			anchorSysNs = 0;
+		}
+	};
+
 	void startReceiver();
 	void stopReceiver();
 	void closeStream();
 
 	void receiveThread(const std::stop_token &token);
 	bool openStream();
+	bool discoverDecoders();
 	bool openVideoDecoder(const AVCodecParameters *parameters);
+	bool openAudioDecoder(const AVCodecParameters *parameters);
 	bool configureHardwareDecoder(AVCodecContext *codecContext, const AVCodec *codec);
 	static AVPixelFormat selectHardwareFormat(AVCodecContext *codecContext, const AVPixelFormat *formats);
 	bool transferHardwareFrame(AVFrame *input, AVFrame *&output);
+	void drainVideoFrames(AVFrame *frame, bool &videoDecodedSinceOpen, int packetSize,
+			      bool &reconnectWithSoftwareDecoder, int &receiveErrors);
+	void drainAudioFrames(AVFrame *frame);
+	bool recoverVideoDecoder(int lastError, bool &reconnectWithSoftwareDecoder);
+	std::optional<uint64_t> computePresentationTimestamp(const AVFrame *frame, int streamIdx, bool isVideo);
+	void logRateLimitedDecodeError(const char *action, int errorCode, uint64_t &lastLogNs);
 	void flushVideoDecoder();
 	void flushAudioDecoder();
 	void submitFrame(AVFrame *frame);
 	void submitAudio(AVFrame *frame);
 	static bool geometryAllowed(int width, int height);
 	static bool isHardwareFrame(const AVFrame *frame);
+	static bool isLoopbackHost(const std::string &host);
+	static const std::string &decoderWhitelist();
 	void resetHardwareDecoder();
+	void releaseHardwareDeviceCache();
 
 	static int ffmpegInterruptCallback(void *opaque);
 	static void logFfmpegError(int level, const char *action, int errorCode);
@@ -156,7 +182,8 @@ private:
 	static const AVCodec *findSoftwareDecoder(AVCodecID codecId);
 	static void setObsColorMetadata(obs_source_frame &obsFrame, const AVFrame *frame);
 
-	static constexpr auto c_reconnectRetryInterval = std::chrono::seconds(5);
+	static constexpr std::chrono::milliseconds c_reconnectRetryMin{100};
+	static constexpr std::chrono::milliseconds c_reconnectRetryMax{1000};
 	static constexpr int c_maxWidth = 4096;
 	static constexpr int c_maxHeight = 4096;
 	static constexpr int64_t c_maxPixels = 3840LL * 2160;
@@ -167,6 +194,7 @@ private:
 	std::string m_streamID;
 	std::string m_host;
 	std::map<AVCodecID, const AVCodec *> m_codecs;
+	Transport m_transport{Transport::SRT};
 
 	std::mutex m_mutex;
 	std::mutex m_callbackMutex;
@@ -181,10 +209,12 @@ private:
 	AVFormatContextPtr m_avFormatContext;
 	AVFramePtr m_cpuTransferFrame;
 	AVBufferRef *m_hwDeviceContext = nullptr;
+	std::map<AVHWDeviceType, AVBufferRef *> m_hwDeviceCache;
 	AVPixelFormat m_hardwarePixelFormat = AV_PIX_FMT_NONE;
 	bool m_usingHardwareDecoder = false;
 	bool m_loggedHardwareFrameTransfer = false;
 	bool m_forceSoftwareVideoDecoder = false;
+	bool m_audioDecoderFailed = false;
 	SwsContextPtr m_swsContext;
 	ScaledBuffer m_scaledBuffer;
 	SwrContextPtr m_swrContext;
@@ -196,8 +226,25 @@ private:
 	int m_videoStreamIdx = -1;
 	int m_audioStreamIdx = -1;
 
+	StreamClock m_sharedClock;
+	StreamClock m_videoFallbackClock;
+	StreamClock m_audioFallbackClock;
+	uint64_t m_lastVideoObsTs = 0;
+	uint64_t m_lastAudioObsTs = 0;
+	int64_t m_lastVideoPtsNs = AV_NOPTS_VALUE;
+	uint64_t m_estimatedVideoFrameNs = 33333333ULL;
+
+	int m_consecutiveVideoErrors = 0;
+	int m_videoFlushesSinceFrame = 0;
+	int m_videoReopensSinceFrame = 0;
+	uint64_t m_lastVideoErrorLogNs = 0;
+	uint64_t m_lastAudioErrorLogNs = 0;
+	uint64_t m_lastCorruptLogNs = 0;
+	uint64_t m_lastCatchUpLogNs = 0;
+
 	std::atomic<uint64_t> m_bitCount{0};
 	std::atomic<uint64_t> m_bitrateLastCheck{0};
 	std::atomic<uint32_t> m_lastBitrate{0};
+	std::atomic<bool> m_videoDecoded{false};
 	std::atomic<int> m_videoCodecId{AV_CODEC_ID_NONE};
 };

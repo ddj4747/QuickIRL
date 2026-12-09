@@ -38,26 +38,47 @@ public:
 
 	static uint16_t getAvailablePort();
 	static bool isForwardingPossible();
+	static bool isLocalNetworkBlocked();
 	static void waitForInitialAvailabilityCheck();
 	static uint16_t reserveUdpPort(uint16_t preferred = 0);
 	static void releaseUdpPort(uint16_t port);
 
 signals:
 	void onPortForwardFinished(bool success);
+	void availabilityChanged(bool available);
 
 private:
+	struct GatewayInfo {
+		std::string controlUrl;
+		std::string serviceType;
+		std::string lanAddress;
+	};
+
 	bool tryForwardPortUPnP();
+	bool tryForwardWithGateway(const GatewayInfo &gateway);
 	bool tryClosePortUPnP() const;
 	bool tryRenewPortLeaseUPnP() const;
+	static std::optional<uint32_t> queryLeaseDuration(const GatewayInfo &gateway, const std::string &port,
+							  const std::string &protocol);
+	static std::chrono::seconds computeRenewInterval(uint32_t leaseSeconds);
+	static const std::string &mappingDescription();
 	void startNetworkMonitoring();
 	void checkNetworkInterfaces();
 	void checkForwardingAvailability();
+	void scheduleUnavailableRetry();
 	void startAvailabilityCheckLocked();
 	static QStringList networkInterfaces();
-	static bool discoverGateway(UPNPUrls &urls, IGDdatas &data, std::string &lanAddress);
+	static bool discoverGateway(GatewayInfo &gateway, int *discoveryError = nullptr);
+	static std::optional<GatewayInfo> cachedGateway();
+	static void cacheGateway(const GatewayInfo &gateway, uint64_t generation);
+	static void invalidateCachedGateway();
 
-	static constexpr std::chrono::seconds LEASE_RENEW_INTERVAL = std::chrono::seconds(60);
-	static constexpr std::chrono::seconds LEASE_DURATION = std::chrono::seconds(90);
+	static constexpr std::chrono::seconds FALLBACK_LEASE_DURATION_LONG = std::chrono::seconds(86400);
+	static constexpr std::chrono::seconds FALLBACK_LEASE_DURATION_SHORT = std::chrono::seconds(3600);
+	static constexpr std::chrono::seconds MIN_RENEW_INTERVAL = std::chrono::seconds(30);
+	static constexpr std::chrono::seconds MAX_RENEW_INTERVAL = std::chrono::seconds(43200);
+	static constexpr std::chrono::seconds RETRY_MIN_INTERVAL = std::chrono::seconds(2);
+	static constexpr std::chrono::seconds RETRY_MAX_INTERVAL = std::chrono::seconds(30);
 
 	static std::mutex s_reservedPortsMutex;
 	static std::set<uint16_t> s_reservedPorts;
@@ -65,9 +86,11 @@ private:
 	static std::mutex s_availabilityMutex;
 	static std::condition_variable s_availabilityCondition;
 	static std::atomic<bool> s_forwardingAvailable;
+	static std::atomic<bool> s_localNetworkBlocked;
 	static bool s_initialAvailabilityChecked;
 	static size_t s_instanceCount;
 	static uint64_t s_networkGeneration;
+	static std::optional<GatewayInfo> s_cachedGateway;
 
 	std::string m_port;
 	std::string m_protocol;
@@ -80,10 +103,12 @@ private:
 	QList<QFutureWatcher<void> *> m_availabilityWatchers;
 	QTimer *m_timer;
 	QTimer *m_networkTimer;
+	QTimer *m_availabilityRetryTimer;
+	std::chrono::seconds m_availabilityRetryDelay{RETRY_MIN_INTERVAL};
 
 	// UPnP
-	UPNPUrls m_urls{};
-	IGDdatas m_data{};
-	std::string m_lanAddress;
+	GatewayInfo m_gateway;
 	std::string m_publicAddress;
+	uint32_t m_leaseDurationSec{0};
+	std::chrono::seconds m_leaseRenewInterval{0};
 };
