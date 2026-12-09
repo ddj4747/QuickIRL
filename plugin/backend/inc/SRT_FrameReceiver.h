@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <obs-module.h>
@@ -129,6 +130,18 @@ public:
 	NO_DISCARD int videoCodec() const;
 
 private:
+	struct StreamClock {
+		bool anchored = false;
+		int64_t anchorPtsNs = 0;
+		uint64_t anchorSysNs = 0;
+
+		void reset() {
+			anchored = false;
+			anchorPtsNs = 0;
+			anchorSysNs = 0;
+		}
+	};
+
 	void startReceiver();
 	void stopReceiver();
 	void closeStream();
@@ -141,6 +154,12 @@ private:
 	bool configureHardwareDecoder(AVCodecContext *codecContext, const AVCodec *codec);
 	static AVPixelFormat selectHardwareFormat(AVCodecContext *codecContext, const AVPixelFormat *formats);
 	bool transferHardwareFrame(AVFrame *input, AVFrame *&output);
+	void drainVideoFrames(AVFrame *frame, bool &videoDecodedSinceOpen, int packetSize,
+			      bool &reconnectWithSoftwareDecoder, int &receiveErrors);
+	void drainAudioFrames(AVFrame *frame);
+	bool recoverVideoDecoder(int lastError, bool &reconnectWithSoftwareDecoder);
+	std::optional<uint64_t> computePresentationTimestamp(const AVFrame *frame, int streamIdx, bool isVideo);
+	void logRateLimitedDecodeError(const char *action, int errorCode, uint64_t &lastLogNs);
 	void flushVideoDecoder();
 	void flushAudioDecoder();
 	void submitFrame(AVFrame *frame);
@@ -206,6 +225,22 @@ private:
 	int m_swrSrcChannels = 0;
 	int m_videoStreamIdx = -1;
 	int m_audioStreamIdx = -1;
+
+	StreamClock m_sharedClock;
+	StreamClock m_videoFallbackClock;
+	StreamClock m_audioFallbackClock;
+	uint64_t m_lastVideoObsTs = 0;
+	uint64_t m_lastAudioObsTs = 0;
+	int64_t m_lastVideoPtsNs = AV_NOPTS_VALUE;
+	uint64_t m_estimatedVideoFrameNs = 33333333ULL;
+
+	int m_consecutiveVideoErrors = 0;
+	int m_videoFlushesSinceFrame = 0;
+	int m_videoReopensSinceFrame = 0;
+	uint64_t m_lastVideoErrorLogNs = 0;
+	uint64_t m_lastAudioErrorLogNs = 0;
+	uint64_t m_lastCorruptLogNs = 0;
+	uint64_t m_lastCatchUpLogNs = 0;
 
 	std::atomic<uint64_t> m_bitCount{0};
 	std::atomic<uint64_t> m_bitrateLastCheck{0};

@@ -5,7 +5,10 @@
 #include <QNetworkInformation>
 #include <QNetworkInterface>
 #include <QUdpSocket>
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <plugin-support.h>
 #include <set>
@@ -108,8 +111,12 @@ void PortForwarder::forward() {
 				m_forwardInProgress.store(false);
 				m_availabilityRetryTimer->stop();
 				m_availabilityRetryDelay = RETRY_MIN_INTERVAL;
-				m_timer->setInterval(LEASE_RENEW_INTERVAL);
-				m_timer->start();
+				if (m_leaseRenewInterval.count() > 0) {
+					m_timer->setInterval(m_leaseRenewInterval);
+					m_timer->start();
+				} else {
+					m_timer->stop();
+				}
 
 				emit availabilityChanged(true);
 				emit onPortForwardFinished(true);
@@ -119,6 +126,7 @@ void PortForwarder::forward() {
 }
 
 void PortForwarder::close() {
+	m_timer->stop();
 	(void)tryClosePortUPnP();
 	m_publicAddress.clear();
 	m_forwarded.store(false);
@@ -319,19 +327,87 @@ void PortForwarder::invalidateCachedGateway() {
 	s_cachedGateway.reset();
 }
 
-bool PortForwarder::tryForwardWithGateway(const GatewayInfo &gateway) {
+const std::string &PortForwarder::mappingDescription() {
 	static const std::string name = std::format("OBS_PLUGIN_{}_{}", PLUGIN_NAME, PLUGIN_VERSION);
-	static const std::string leaseDuration = std::to_string(LEASE_DURATION.count());
+	return name;
+}
 
-	const int result = UPNP_AddPortMapping(gateway.controlUrl.c_str(), gateway.serviceType.c_str(), m_port.c_str(),
-					       m_port.c_str(), gateway.lanAddress.c_str(), name.c_str(),
-					       m_protocol.c_str(), nullptr, leaseDuration.c_str());
+std::optional<uint32_t> PortForwarder::queryLeaseDuration(const GatewayInfo &gateway, const std::string &port,
+							  const std::string &protocol) {
+	char intClient[40] = {};
+	char intPort[16] = {};
+	char desc[80] = {};
+	char enabled[16] = {};
+	char leaseDuration[32] = {};
+
+	const int ret = UPNP_GetSpecificPortMappingEntry(gateway.controlUrl.c_str(), gateway.serviceType.c_str(),
+							 port.c_str(), protocol.c_str(), nullptr, intClient, intPort,
+							 desc, enabled, leaseDuration);
+	if (ret != UPNPCOMMAND_SUCCESS || leaseDuration[0] == '\0') {
+		return std::nullopt;
+	}
+
+	char *endPtr = nullptr;
+	const unsigned long parsed = std::strtoul(leaseDuration, &endPtr, 10);
+	if (endPtr == leaseDuration || (endPtr != nullptr && *endPtr != '\0')) {
+		return std::nullopt;
+	}
+
+	return static_cast<uint32_t>(std::min<unsigned long>(parsed, std::numeric_limits<uint32_t>::max()));
+}
+
+std::chrono::seconds PortForwarder::computeRenewInterval(const uint32_t leaseSeconds) {
+	if (leaseSeconds == 0) {
+		return std::chrono::seconds(0);
+	}
+
+	const uint64_t threeQuarters = (static_cast<uint64_t>(leaseSeconds) * 3ULL) / 4ULL;
+	const uint64_t target = threeQuarters > 0 ? threeQuarters : std::max<uint64_t>(leaseSeconds / 2ULL, 1ULL);
+	const uint64_t clamped = std::clamp<uint64_t>(target, static_cast<uint64_t>(MIN_RENEW_INTERVAL.count()),
+						      static_cast<uint64_t>(MAX_RENEW_INTERVAL.count()));
+	return std::chrono::seconds(std::min<uint64_t>(clamped, std::max<uint64_t>(leaseSeconds - 1ULL, 1ULL)));
+}
+
+bool PortForwarder::tryForwardWithGateway(const GatewayInfo &gateway) {
+	const std::string &name = mappingDescription();
+	const uint32_t candidateLeases[] = {
+		0U,
+		static_cast<uint32_t>(FALLBACK_LEASE_DURATION_LONG.count()),
+		static_cast<uint32_t>(FALLBACK_LEASE_DURATION_SHORT.count()),
+	};
+
+	uint32_t requestedLease = 0;
+	int result = UPNPCOMMAND_UNKNOWN_ERROR;
+	for (const uint32_t candidate : candidateLeases) {
+		const std::string leaseStr = std::to_string(candidate);
+		result = UPNP_AddPortMapping(gateway.controlUrl.c_str(), gateway.serviceType.c_str(), m_port.c_str(),
+					     m_port.c_str(), gateway.lanAddress.c_str(), name.c_str(),
+					     m_protocol.c_str(), nullptr, leaseStr.c_str());
+		if (result == UPNPCOMMAND_SUCCESS) {
+			requestedLease = candidate;
+			break;
+		}
+	}
 
 	if (result != UPNPCOMMAND_SUCCESS) {
+		obs_log(LOG_WARNING, "UPnP AddPortMapping failed for %s port %s (error %d)", m_protocol.c_str(),
+			m_port.c_str(), result);
 		return false;
 	}
 
 	m_gateway = gateway;
+	const std::optional<uint32_t> actualLease = queryLeaseDuration(gateway, m_port, m_protocol);
+	const uint32_t effectiveLease = actualLease.value_or(requestedLease);
+	m_leaseDurationSec = requestedLease;
+	m_leaseRenewInterval = computeRenewInterval(effectiveLease);
+
+	if (m_leaseRenewInterval.count() == 0) {
+		obs_log(LOG_INFO, "UPnP forwarded %s port %s (permanent lease; no periodic renewal)",
+			m_protocol.c_str(), m_port.c_str());
+	} else {
+		obs_log(LOG_INFO, "UPnP forwarded %s port %s (lease %us; renewing every %llds)", m_protocol.c_str(),
+			m_port.c_str(), effectiveLease, static_cast<long long>(m_leaseRenewInterval.count()));
+	}
 
 	char externalIPAddress[40] = {0};
 	if (UPNP_GetExternalIPAddress(m_gateway.controlUrl.c_str(), m_gateway.serviceType.c_str(), externalIPAddress) ==
@@ -435,12 +511,16 @@ bool PortForwarder::tryRenewPortLeaseUPnP() const {
 		return false;
 	}
 
-	static const std::string name = std::format("{}_{}", PLUGIN_NAME, PLUGIN_VERSION);
-	static const std::string leaseDuration = std::to_string(LEASE_DURATION.count());
+	const std::string &name = mappingDescription();
+	const std::string leaseDuration = std::to_string(m_leaseDurationSec);
 
 	const int result = UPNP_AddPortMapping(m_gateway.controlUrl.c_str(), m_gateway.serviceType.c_str(),
 					       m_port.c_str(), m_port.c_str(), m_gateway.lanAddress.c_str(),
 					       name.c_str(), m_protocol.c_str(), nullptr, leaseDuration.c_str());
+	if (result != UPNPCOMMAND_SUCCESS) {
+		obs_log(LOG_WARNING, "UPnP lease renewal failed for %s port %s (error %d)", m_protocol.c_str(),
+			m_port.c_str(), result);
+	}
 
 	return (result == UPNPCOMMAND_SUCCESS);
 }

@@ -58,6 +58,10 @@ private:
 	bool tryForwardWithGateway(const GatewayInfo &gateway);
 	bool tryClosePortUPnP() const;
 	bool tryRenewPortLeaseUPnP() const;
+	static std::optional<uint32_t> queryLeaseDuration(const GatewayInfo &gateway, const std::string &port,
+							  const std::string &protocol);
+	static std::chrono::seconds computeRenewInterval(uint32_t leaseSeconds);
+	static const std::string &mappingDescription();
 	void startNetworkMonitoring();
 	void checkNetworkInterfaces();
 	void checkForwardingAvailability();
@@ -69,8 +73,10 @@ private:
 	static void cacheGateway(const GatewayInfo &gateway, uint64_t generation);
 	static void invalidateCachedGateway();
 
-	static constexpr std::chrono::seconds LEASE_RENEW_INTERVAL = std::chrono::seconds(60);
-	static constexpr std::chrono::seconds LEASE_DURATION = std::chrono::seconds(90);
+	static constexpr std::chrono::seconds FALLBACK_LEASE_DURATION_LONG = std::chrono::seconds(86400);
+	static constexpr std::chrono::seconds FALLBACK_LEASE_DURATION_SHORT = std::chrono::seconds(3600);
+	static constexpr std::chrono::seconds MIN_RENEW_INTERVAL = std::chrono::seconds(30);
+	static constexpr std::chrono::seconds MAX_RENEW_INTERVAL = std::chrono::seconds(43200);
 	static constexpr std::chrono::seconds RETRY_MIN_INTERVAL = std::chrono::seconds(2);
 	static constexpr std::chrono::seconds RETRY_MAX_INTERVAL = std::chrono::seconds(30);
 
@@ -103,4 +109,6 @@ private:
 	// UPnP
 	GatewayInfo m_gateway;
 	std::string m_publicAddress;
+	uint32_t m_leaseDurationSec{0};
+	std::chrono::seconds m_leaseRenewInterval{0};
 };
