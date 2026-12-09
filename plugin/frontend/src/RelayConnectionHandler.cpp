@@ -257,7 +257,7 @@ void RelayConnectionHandler::pollAvailability() {
 				const QJsonArray feeds =
 					QJsonDocument::fromJson(QByteArray::fromStdString(response.body)).array();
 
-				for (const QJsonValue &feed : feeds) {
+				for (const QJsonValue feed : feeds) {
 					const QJsonObject entry = feed.toObject();
 
 					if (entry.value(QStringLiteral("streamKey")).toString() == streamKey) {

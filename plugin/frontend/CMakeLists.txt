@@ -33,6 +33,10 @@ target_include_directories(plugin_frontend PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/in
 
 set_target_properties(plugin_frontend PROPERTIES AUTOMOC ON)
 
+if(APPLE)
+  target_link_libraries(plugin_frontend PRIVATE "-framework Security")
+endif()
+
 if(OS_LINUX OR OS_FREEBSD OR OS_OPENBSD)
   set_property(TARGET plugin_frontend PROPERTY POSITION_INDEPENDENT_CODE ON)
 endif()
