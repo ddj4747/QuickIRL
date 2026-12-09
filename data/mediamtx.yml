@@ -1,5 +1,6 @@
 api: yes
 apiAddress: 127.0.0.1:9997
+hls: no
 srt: yes
 srtAddress: 0.0.0.0:8890
 rtsp: yes
