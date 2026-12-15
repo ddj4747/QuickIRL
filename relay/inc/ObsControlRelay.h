@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 class ObsControlRelay final {
 public:
@@ -38,13 +39,16 @@ private:
 	void handleConnection(httplib::ws::WebSocket &socket);
 	void handleResponse(const std::string &message);
 	void forward(const httplib::Request &request, httplib::Response &response);
-	void disconnectLocked() const;
+	std::vector<std::shared_ptr<PendingRequest>> disconnectLocked() const;
+	static void notifyAll(const std::vector<std::shared_ptr<PendingRequest>> &requests);
 
 	std::unique_ptr<httplib::SSLServer> m_server;
 	std::thread m_thread;
 	Authorize m_authorize;
 	std::mutex m_mutex;
+	std::condition_variable m_writersDrained;
 	httplib::ws::WebSocket *m_socket{nullptr};
+	size_t m_activeWriters{0};
 	std::map<std::string, std::shared_ptr<PendingRequest>> m_pending;
 	bool m_stopping{false};
 };
