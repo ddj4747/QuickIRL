@@ -32,6 +32,17 @@ target_link_libraries(
 )
 target_compile_features(relay_server PRIVATE cxx_std_20)
 set_target_properties(relay_server PROPERTIES AUTOMOC ON OUTPUT_NAME obs-relay)
+if(APPLE AND DEFINED Qt6_DIR)
+  get_filename_component(_qt_lib_dir "${Qt6_DIR}/../.." ABSOLUTE)
+  set_target_properties(
+    relay_server
+    PROPERTIES
+      BUILD_WITH_INSTALL_RPATH FALSE
+      BUILD_RPATH "${_qt_lib_dir}"
+      XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@executable_path/../Frameworks ${_qt_lib_dir}"
+      XCODE_ATTRIBUTE_ENABLE_HARDENED_RUNTIME NO
+  )
+endif()
 
 if(WIN32)
   set(_relay_executable_suffix ".exe")
