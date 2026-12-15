@@ -704,6 +704,7 @@ void PluginSettingsWindow::onPartitionSelectorValueChanged() {
 		m_partitionSettingsLayout->removeWidget(widget);
 		disconnect(widget, nullptr, this, nullptr);
 		m_partitionSettings.pop_back();
+		widget->hide();
 		widget->deleteLater();
 	}
 
@@ -730,7 +731,9 @@ void PluginSettingsWindow::onPartitionSelectorValueChanged() {
 		m_partitionSettingsLayout->addWidget(card);
 	}
 
-	for (PartitionSettingsWidget *const partition : m_partitionSettings) {
+	for (qsizetype i = 0; i < m_partitionSettings.count(); ++i) {
+		PartitionSettingsWidget *const partition = m_partitionSettings.at(i);
+		partition->setIndex(static_cast<int>(i));
 		partition->updateValue(maxBitrate);
 	}
 
@@ -808,6 +811,19 @@ void PluginSettingsWindow::onPartitionRemoveRequested(const int partition) {
 	const QList<int> values = m_sourcePartitionSelector->getHandleValues();
 	if (values.isEmpty()) {
 		return;
+	}
+
+	if (partition >= 0 && partition < m_partitionSettings.count()) {
+		PartitionSettingsWidget *widget = m_partitionSettings.takeAt(partition);
+		m_partitionSettingsLayout->removeWidget(widget);
+		disconnect(widget, nullptr, this, nullptr);
+		widget->hide();
+		widget->deleteLater();
+		if (m_focusedPartitionSettings == partition) {
+			m_focusedPartitionSettings = -1;
+		} else if (m_focusedPartitionSettings > partition) {
+			--m_focusedPartitionSettings;
+		}
 	}
 
 	const int handleToRemove = (partition > 0) ? (partition - 1) : 0;

@@ -19,6 +19,7 @@ public:
 					 int min = 0, int max = INT_MAX);
 	~PartitionSettingsWidget() override;
 
+	void setIndex(int index);
 	void updateValue(int max) const;
 	void setHighlighted(bool highlighted);
 	void setSelectedScene(const QString &sceneName);

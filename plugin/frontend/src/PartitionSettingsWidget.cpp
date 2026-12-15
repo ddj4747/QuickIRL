@@ -156,6 +156,15 @@ void PartitionSettingsWidget::refreshIcons() const {
 	m_rangeBadgeLabel->setPalette(badgePalette);
 }
 
+void PartitionSettingsWidget::setIndex(const int index) {
+	if (m_index == index) {
+		return;
+	}
+
+	m_index = index;
+	m_titleLabel->setText(QStringLiteral("Partition %1").arg(m_index + 1));
+}
+
 void PartitionSettingsWidget::updateValue(const int max) const {
 	const QList<int> values = m_selector->getHandleValues();
 	const qsizetype count = values.size();
