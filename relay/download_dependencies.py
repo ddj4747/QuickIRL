@@ -14,7 +14,8 @@ from pathlib import Path
 
 RELEASES = {
     "go-irl": ("ddj4747/go-irl", "v1.2.0"),
-    "mediamtx": ("bluenviron/mediamtx", "v1.20.1"),
+    # Upstream v1.22.1 (latest stable) plus QuickIRL's RTMP discovery patch, built by the fork's release workflow.
+    "mediamtx": ("tapyk/mediamtx", "v1.22.1-quickirl.1"),
 }
 
 DOWNLOAD_TIMEOUT_SECONDS = 60
