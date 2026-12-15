@@ -6,10 +6,6 @@
 #include <mutex>
 #include <string_view>
 
-extern "C" {
-#include <libavutil/log.h>
-}
-
 namespace {
 constexpr std::string_view c_preferredDecoders[] = {
 	// NVIDIA CUVID/NVDEC
@@ -101,6 +97,12 @@ bool canOpenDecoder(const AVCodec *codec) {
 		return false;
 	}
 
+	// Only hardware wrappers can fail to open for a missing device. Opening every software
+	// decoder just to discard it made source creation slow.
+	if ((codec->capabilities & AV_CODEC_CAP_HARDWARE) == 0) {
+		return true;
+	}
+
 	AVCodecContext *ctx = avcodec_alloc_context3(codec);
 	if (!ctx)
 		return false;
@@ -117,7 +119,8 @@ std::vector<DecoderInfo> collectDecoders(const AVCodecID codecId) {
 	const AVCodec *codec = nullptr;
 
 	while ((codec = av_codec_iterate(&iterator)) != nullptr) {
-		if (!av_codec_is_decoder(codec) || codec->id != codecId)
+		if (!av_codec_is_decoder(codec) || codec->id != codecId ||
+		    (codec->capabilities & AV_CODEC_CAP_EXPERIMENTAL) != 0)
 			continue;
 
 		if (!canOpenDecoder(codec)) {
@@ -151,10 +154,8 @@ std::vector<DecoderInfo> findDecoders(const AVCodecID codecId) {
 		return cached->second;
 	}
 
-	const int previousLevel = av_log_get_level();
-	av_log_set_level(AV_LOG_QUIET);
+	// No av_log_set_level() here: it is process-global and races with OBS's own FFmpeg logging.
 	std::vector<DecoderInfo> result = collectDecoders(codecId);
-	av_log_set_level(previousLevel);
 
 	cache.emplace(codecId, result);
 	return result;
