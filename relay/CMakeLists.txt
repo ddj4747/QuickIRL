@@ -3,12 +3,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   project(obs_relay LANGUAGES CXX)
   find_package(Qt6 REQUIRED COMPONENTS Core Network)
   find_package(spdlog REQUIRED)
+  find_package(yaml-cpp REQUIRED)
   find_package(httplib REQUIRED)
   find_package(OpenSSL REQUIRED)
   add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../common" "${CMAKE_CURRENT_BINARY_DIR}/common")
 endif()
-
-find_package(yaml-cpp REQUIRED)
 
 file(
   GLOB_RECURSE RELAY_SOURCES

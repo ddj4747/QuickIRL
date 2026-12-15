@@ -19,6 +19,7 @@ conan profile detect --force
 cat > .env <<'EOF'
 DISABLE_DEBUG=true
 BUILD_TESTS=false
+BUILD_RELAY=false
 QT_DIR=/usr
 OBS_STUDIO_PATH=/
 EOF
