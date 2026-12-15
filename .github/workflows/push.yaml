@@ -10,6 +10,9 @@ on:
       - '*'
 permissions:
   contents: write
+concurrency:
+  group: '${{ github.workflow }} @ ${{ github.ref }}'
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 jobs:
   check-format:
     name: Check Formatting
@@ -81,7 +84,10 @@ jobs:
           for variant_data in "${variants[@]}"; do
             IFS=';' read -r variant suffix <<< "${variant_data}"
 
-            candidates=(*-${variant}-${commit_hash}/@(*|*-dbgsym).@(${suffix}))
+            candidates=(
+              *-${variant}-${commit_hash}/@(*|*-dbgsym).@(${suffix})
+              *-${variant}-${commit_hash}-dbgsym/@(*|*-dbgsym).@(${suffix})
+            )
 
             for candidate in "${candidates[@]}"; do
               mv "${candidate}" "${root_dir}"
@@ -94,6 +100,7 @@ jobs:
           : Generate Checksums
           if [[ "${RUNNER_DEBUG}" ]]; then set -x; fi
           shopt -s extglob
+          shopt -s nullglob
 
           echo "### Checksums" > ${{ github.workspace }}/CHECKSUMS.txt
           for file in ${{ github.workspace }}/@(*.exe|*.deb|*.ddeb|*.pkg|*.tar.xz|*.zip); do

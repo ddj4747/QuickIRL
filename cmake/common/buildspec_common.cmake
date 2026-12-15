@@ -81,15 +81,34 @@ function(_setup_obs_studio)
   )
   message(STATUS "Configure ${label} (${arch}) - done")
 
-  message(STATUS "Build ${label} (Debug - ${arch})")
-  execute_process(
-    COMMAND "${CMAKE_COMMAND}" --build build_${arch} --target obs-frontend-api --config Debug --parallel
-    WORKING_DIRECTORY "${dependencies_dir}/${_obs_destination}"
-    RESULT_VARIABLE _process_result
-    COMMAND_ERROR_IS_FATAL ANY
-    OUTPUT_QUIET
+  string(TOLOWER "$ENV{DISABLE_DEBUG}" _disable_debug_env)
+  string(TOLOWER "${CMAKE_BUILD_TYPE}" _cmake_build_type_lower)
+  string(TOLOWER "$ENV{CONFIG}" _env_config_lower)
+  set(_build_obs_debug TRUE)
+  if(
+    DEFINED ENV{CI}
+    AND NOT "$ENV{CI}" STREQUAL ""
+    AND NOT "$ENV{CI}" STREQUAL "false"
+    AND NOT "$ENV{CI}" STREQUAL "0"
+    AND NOT _cmake_build_type_lower STREQUAL "debug"
+    AND NOT _env_config_lower STREQUAL "debug"
   )
-  message(STATUS "Build ${label} (Debug - ${arch}) - done")
+    set(_build_obs_debug FALSE)
+  elseif(_disable_debug_env MATCHES "^(true|1|yes|on)$")
+    set(_build_obs_debug FALSE)
+  endif()
+
+  if(_build_obs_debug)
+    message(STATUS "Build ${label} (Debug - ${arch})")
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" --build build_${arch} --target obs-frontend-api --config Debug --parallel
+      WORKING_DIRECTORY "${dependencies_dir}/${_obs_destination}"
+      RESULT_VARIABLE _process_result
+      COMMAND_ERROR_IS_FATAL ANY
+      OUTPUT_QUIET
+    )
+    message(STATUS "Build ${label} (Debug - ${arch}) - done")
+  endif()
 
   message(STATUS "Build ${label} (Release - ${arch})")
   execute_process(
@@ -129,6 +148,7 @@ function(_check_dependencies)
 
   string(JSON dependency_data GET ${buildspec} dependencies)
 
+  set(_obs_studio_needed TRUE)
   foreach(dependency IN LISTS dependencies_list)
     string(JSON data GET ${dependency_data} ${dependency})
     string(JSON version GET ${data} version)
@@ -164,11 +184,41 @@ function(_check_dependencies)
     set(skip FALSE)
     if(dependency STREQUAL prebuilt OR dependency STREQUAL qt6)
       if(OBS_DEPENDENCY_${dependency}_${arch}_HASH STREQUAL ${hash})
+        if(EXISTS "${dependencies_dir}/${destination}")
+          list(APPEND CMAKE_PREFIX_PATH "${dependencies_dir}/${destination}")
+        endif()
         _check_deps_version(${version})
 
         if(found)
           set(skip TRUE)
         endif()
+      endif()
+    elseif(dependency STREQUAL obs-studio)
+      set(_obs_frontend_installed FALSE)
+      if(
+        EXISTS "${dependencies_dir}/lib/cmake/obs-frontend-api/obs-frontend-apiConfig.cmake"
+        OR EXISTS "${dependencies_dir}/cmake/obs-frontend-api/obs-frontend-apiConfig.cmake"
+      )
+        set(_obs_frontend_installed TRUE)
+      endif()
+
+      set(_libobs_installed FALSE)
+      if(
+        EXISTS "${dependencies_dir}/lib/cmake/libobs/libobsConfig.cmake"
+        OR EXISTS "${dependencies_dir}/cmake/libobs/libobsConfig.cmake"
+        OR EXISTS "${dependencies_dir}/Frameworks/libobs.framework/Resources/cmake/libobsConfig.cmake"
+      )
+        set(_libobs_installed TRUE)
+      endif()
+
+      if(
+        OBS_DEPENDENCY_${dependency}_${arch}_HASH STREQUAL ${hash}
+        AND _obs_frontend_installed
+        AND _libobs_installed
+      )
+        list(APPEND CMAKE_PREFIX_PATH "${dependencies_dir}")
+        set(_obs_studio_needed FALSE)
+        set(skip TRUE)
       endif()
     endif()
 
@@ -230,7 +280,9 @@ function(_check_dependencies)
 
   set(CMAKE_PREFIX_PATH ${CMAKE_PREFIX_PATH} CACHE PATH "CMake prefix search path" FORCE)
 
-  _setup_obs_studio()
+  if(_obs_studio_needed)
+    _setup_obs_studio()
+  endif()
 
   return(PROPAGATE CMAKE_PREFIX_PATH)
 endfunction()
