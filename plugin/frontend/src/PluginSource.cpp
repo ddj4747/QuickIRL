@@ -138,6 +138,11 @@ std::vector<std::pair<std::string, uint64_t>> PluginSource::getBitrates() {
 }
 
 PluginSource::PluginSource(obs_data_t *settings, obs_source_t *source) : m_source(source) {
+	// This source is latency-sensitive. OBS's default async queue can retain
+	// several decoded frames before presenting them, which is visible as a
+	// black-screen delay during stream startup and scene switching.
+	obs_source_set_async_unbuffered(m_source, true);
+
 	for (const AVCodecID codecId : c_videoCodecs) {
 		m_decoderInfos.emplace(codecId, findDecoders(codecId));
 	}

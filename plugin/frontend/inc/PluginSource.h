@@ -100,7 +100,7 @@ private:
 	static constexpr int c_defaultSrtLatencyMs = 1000;
 	static constexpr int c_minSrtLatencyMs = 100;
 	static constexpr int c_maxSrtLatencyMs = 5000;
-	static constexpr int c_qrKeyframeIntervalSec = 2;
+	static constexpr int c_qrKeyframeIntervalSec = 1;
 	static constexpr const char *c_qrNamePrefix = "pluginSourceQr";
 
 	static void deleteOnOwningThread(QObject *object);

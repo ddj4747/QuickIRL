@@ -1237,6 +1237,7 @@ bool SRT_FrameReceiver::openStream() {
 
 	if (m_transport == Transport::RTSP) {
 		av_dict_set(&options, "rtsp_transport", "tcp", 0);
+		av_dict_set(&options, "tcp_nodelay", "1", 0);
 		av_dict_set(&options, "timeout", "20000000", 0);
 		av_dict_set(&options, "max_delay", "0", 0);
 		av_dict_set(&options, "fpsprobesize", "0", 0);
@@ -1244,17 +1245,19 @@ bool SRT_FrameReceiver::openStream() {
 	} else {
 		// SRT from MediaMTX and go-irl always carries MPEG-TS; specifying the format skips
 		// container probing and lets PAT/PMT open decoders without waiting for find_stream_info.
+		// Do not set rw_timeout on SRT: libsrt already detects dead peers via its built-in
+		// keepalive (peeridleto, 5s) and interrupt_callback wakes blocked reads within ~100ms,
+		// whereas rw_timeout causes an idle go-irl downstream socket to time out every 60s and
+		// spam mpegts packet-size warnings + reconnects.
 		inputFormat = av_find_input_format("mpegts");
 		const char *const srtLatencyUs = isLoopbackHost(m_host) ? "20000" : "250000";
 		av_dict_set(&options, "mode", "caller", 0);
 		av_dict_set(&options, "connect_timeout", "5000", 0);
-		av_dict_set(&options, "listen_timeout", "5000000", 0);
-		av_dict_set(&options, "rw_timeout", "20000000", 0);
 		av_dict_set(&options, "transtype", "live", 0);
 		av_dict_set(&options, "latency", srtLatencyUs, 0);
 		av_dict_set(&options, "rcvlatency", srtLatencyUs, 0);
 		av_dict_set(&options, "peerlatency", srtLatencyUs, 0);
-		av_dict_set(&options, "probesize", "32768", 0);
+		av_dict_set(&options, "probesize", "8388608", 0);
 		av_dict_set(&options, "analyzeduration", "0", 0);
 		av_dict_set(&options, "fpsprobesize", "0", 0);
 		av_dict_set(&options, "streamid", m_streamID.c_str(), 0);
