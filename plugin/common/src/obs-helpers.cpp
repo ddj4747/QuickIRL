@@ -121,17 +121,27 @@ QIcon getIconFromPath(const QString &path) {
 	return QIcon(resource);
 }
 
+namespace {
 std::vector<std::pair<uint64_t, std::function<void(calldata_t *cd)>>> s_callbacks;
 uint64_t s_currentId = 1;
+bool s_signalsConnected = false;
 std::mutex s_callbacksMutex;
 std::mutex s_signalRegistrationMutex;
 
 void onSourceListChange(void *, calldata_t *cd) {
-	std::lock_guard<std::mutex> lock(s_callbacksMutex);
-	for (const auto &callback : s_callbacks | std::views::values) {
+	std::vector<std::function<void(calldata_t *)>> snapshot;
+	{
+		std::lock_guard<std::mutex> lock(s_callbacksMutex);
+		snapshot.reserve(s_callbacks.size());
+		for (const auto &callback : s_callbacks | std::views::values) {
+			snapshot.push_back(callback);
+		}
+	}
+	for (const auto &callback : snapshot) {
 		callback(cd);
 	}
 }
+} // namespace
 
 void disconnectSourceEditSignals(const uint64_t id) {
 	if (id == 0) {
@@ -162,37 +172,41 @@ void disconnectSourceEditSignals(const uint64_t id) {
 		disconnectSignals = s_callbacks.empty();
 	}
 
-	if (disconnectSignals) {
+	if (disconnectSignals && s_signalsConnected) {
 		signal_handler_t *handler = obs_get_signal_handler();
 		if (!handler) {
+			s_signalsConnected = false;
 			return;
 		}
 
 		signal_handler_disconnect(handler, "source_create", onSourceListChange, nullptr);
 		signal_handler_disconnect(handler, "source_destroy", onSourceListChange, nullptr);
 		signal_handler_disconnect(handler, "source_rename", onSourceListChange, nullptr);
+		s_signalsConnected = false;
 	}
 }
 
 uint64_t connectSourceEditSignals(std::function<void(calldata_t *cd)> callback) {
 	std::lock_guard<std::mutex> registrationLock(s_signalRegistrationMutex);
 	uint64_t id;
-	bool connectSignals;
 
 	{
 		std::lock_guard<std::mutex> lock(s_callbacksMutex);
 		id = s_currentId++;
 		s_callbacks.emplace_back(id, std::move(callback));
-		connectSignals = s_callbacks.size() == 1;
 	}
 
-	if (connectSignals) {
+	if (!s_signalsConnected) {
 		signal_handler_t *handler = obs_get_signal_handler();
-		assert(handler);
+		if (!handler) {
+			obs_log(LOG_WARNING, "obs_get_signal_handler returned null; source edit signals not connected");
+			return id;
+		}
 
 		signal_handler_connect(handler, "source_create", onSourceListChange, nullptr);
 		signal_handler_connect(handler, "source_destroy", onSourceListChange, nullptr);
 		signal_handler_connect(handler, "source_rename", onSourceListChange, nullptr);
+		s_signalsConnected = true;
 	}
 
 	return id;
