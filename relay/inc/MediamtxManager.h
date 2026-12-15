@@ -12,6 +12,7 @@
 #include <deque>
 #include <map>
 #include <string>
+#include <unordered_set>
 
 #ifndef NO_DISCARD
 #define NO_DISCARD [[nodiscard]]
@@ -58,6 +59,12 @@ private:
 		std::string ip;
 	};
 
+	struct TrackedInput {
+		StreamProtocol protocol;
+		QString mediaPath;
+		bool available{false};
+	};
+
 	void onProcessStarted();
 	void onProcessErrorOccurred(QProcess::ProcessError error);
 	void onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
@@ -66,6 +73,7 @@ private:
 	void setInputAvailability(const std::string &streamId, bool available);
 	void addInputWhenReady(const std::string &streamId, StreamProtocol protocol, const std::string &ip);
 	void flushPendingInputs();
+	void updateStatusTimerState();
 	void terminateProcess();
 	void cleanupProcess();
 	static QString pathName(const std::string &streamId, StreamProtocol protocol);
@@ -78,8 +86,11 @@ private:
 	QByteArray m_stdoutBuffer;
 	QNetworkAccessManager *m_networkAccessManager{nullptr};
 	std::deque<PendingInput> m_pendingInputs;
-	std::map<std::string, std::pair<StreamProtocol, bool>> m_inputs;
+	std::map<std::string, TrackedInput> m_inputs;
+	std::unordered_set<std::string> m_inFlightAdds;
 	QTimer *m_inputStatusTimer{nullptr};
+	// A late API reply from an exited process must never change a replacement feed.
+	uint64_t m_processGeneration{0};
 	uint64_t m_statusPollGeneration{0};
 	bool m_statusPollPending{false};
 	bool m_statusPollDirty{false};
