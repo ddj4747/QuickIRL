@@ -86,27 +86,22 @@ bool API_Endpoint::start() {
 
 	m_stopping.store(false);
 
-	const char *dataPathRaw = obs_get_module_data_path(obs_current_module());
-	if (!dataPathRaw) {
-		obs_log(LOG_ERROR, "Plugin data folder wasn't found.");
+	char *configDir = obs_module_config_path("");
+	if (!configDir) {
+		obs_log(LOG_ERROR, "Plugin config folder wasn't found.");
 		return false;
 	}
 
-	const std::filesystem::path dataPath(dataPathRaw);
-	const std::filesystem::path keyPath(dataPath / "key.pem");
-	const std::filesystem::path certPath(dataPath / "cert.pem");
+	os_mkdirs(configDir);
+	const std::filesystem::path configPath(configDir);
+	bfree(configDir);
 
-	if (!CertificateManager::isCertificateValid(certPath) || !CertificateManager::isPrivateKeyValid(keyPath) ||
-	    !CertificateManager::keysMatch(keyPath, certPath)) {
-		if (!CertificateManager::generateCertificate(keyPath, certPath)) {
-			return false;
-		}
-	}
+	const std::filesystem::path keyPath(configPath / "key.pem");
+	const std::filesystem::path certPath(configPath / "cert.pem");
 
-	char *configDir = obs_module_config_path("");
-	if (configDir) {
-		os_mkdirs(configDir);
-		bfree(configDir);
+	if (!CertificateManager::ensureValidCertificate(keyPath, certPath)) {
+		obs_log(LOG_ERROR, "Failed to initialize TLS certificate in config folder.");
+		return false;
 	}
 
 	char *settingsPath = obs_module_config_path(QString("%1_config.json").arg(PLUGIN_NAME).toUtf8().constData());
