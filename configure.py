@@ -112,11 +112,51 @@ def check_env_var(name: str):
         sys.exit(-1)
 
 
+def _truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in ("true", "1", "yes", "on")
+
+
+def _detect_tool_version(executable: str, pattern: str) -> str | None:
+    if not shutil.which(executable):
+        return None
+    try:
+        out = subprocess.check_output([executable, "--version"], text=True, stderr=subprocess.STDOUT)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    match = re.search(pattern, out)
+    return match.group(1) if match else None
+
+
+LOCAL_CONAN_PROFILE = Path("build") / "conan-quickirl.profile"
+
+
+def write_local_conan_profile():
+    """Writes a project-local profile so transitive tool_requires use the system cmake/ninja/pkg-config.
+
+    It extends the user's default profile and is passed with -pr:a, so the global Conan home is never modified.
+    """
+    detected = []
+    for executable, package, pattern in (
+        ("cmake", "cmake", r"cmake version (\d+\.\d+\.\d+)"),
+        ("ninja", "ninja", r"(\d+\.\d+\.\d+)"),
+        ("pkg-config", "pkgconf", r"(\d+\.\d+\.\d+)"),
+    ):
+        version = _detect_tool_version(executable, pattern)
+        if version:
+            detected.append(f"{package}/{version}")
+
+    LOCAL_CONAN_PROFILE.parent.mkdir(parents=True, exist_ok=True)
+    text = "include(default)\n"
+    if detected:
+        text += "\n[platform_tool_requires]\n" + "\n".join(detected) + "\n"
+    LOCAL_CONAN_PROFILE.write_text(text, encoding="utf-8")
+
+
 check_env_var("DISABLE_DEBUG")
 check_env_var("QT_DIR")
-check_env_var("BUILD_TESTS")
 check_env_var("OBS_STUDIO_PATH")
 
+build_relay = not (os.environ.get("BUILD_RELAY", "true").strip().lower() in ("false", "0", "no", "off"))
 current_platform = sys.platform
 
 if current_platform == "win32":
@@ -127,6 +167,7 @@ elif current_platform.startswith("linux"):
     extra_flags = "-c tools.system.package_manager:mode=install -c tools.system.package_manager:sudo=True"
 elif current_platform == "darwin":
     cppstd = "20"
+    # Build dependencies for the plugin's minimum macOS (CMAKE_OSX_DEPLOYMENT_TARGET in CMakePresets.json).
     extra_flags = "-s os.version=13.3"
 else:
     cppstd = "20"
@@ -199,7 +240,7 @@ if not os.path.exists(obs_dir):
 
 
 def install_required_packages():
-    if not required_packages:
+    if not required_packages or _truthy(os.environ.get("CI")):
         return
 
     if package_update_cmd:
@@ -225,12 +266,16 @@ def run_conan_install(build_type: str, arch: str | None = None, output_folder: s
         "conan",
         "install",
         ".",
+        "-pr:a", str(LOCAL_CONAN_PROFILE),
         "-c", f'user.plugin:obs_location="{obs_dir}"',
-        "-c", "tools.cmake.cmaketoolchain:generator=Ninja",
+        "-o", f"&:with_relay={'True' if build_relay else 'False'}",
         common_build_missing,
         f"-s compiler.cppstd={cppstd}",
         f"-s build_type={build_type}"
     ]
+
+    if current_platform.startswith("linux"):
+        cmd_parts.extend(("-c", "tools.cmake.cmaketoolchain:generator=Ninja"))
 
     if arch:
         cmd_parts.append(f"-s arch={arch}")
@@ -332,32 +377,30 @@ def create_macos_universal_libraries():
         print(f"OpenSSL package is missing required static libraries: {', '.join(missing_openssl)}")
         sys.exit(-1)
 
-    arm_zlib = conan_package_folder(arm_generators, "zlib", required=False)
-    if arm_zlib:
-        x86_zlib = conan_package_folder(x86_generators, "zlib")
-        lipo_static_libraries("zlib", arm_zlib, x86_zlib, universal_lib_dir)
-
     arm_qr = conan_package_folder(arm_generators, "qr-code-generator")
     x86_qr = conan_package_folder(x86_generators, "qr-code-generator")
     lipo_static_libraries("qr-code-generator", arm_qr, x86_qr, universal_lib_dir)
 
-    arm_yaml = conan_package_folder(arm_generators, "yaml-cpp")
-    x86_yaml = conan_package_folder(x86_generators, "yaml-cpp")
-    lipo_static_libraries("yaml-cpp", arm_yaml, x86_yaml, universal_lib_dir)
+    for optional_pkg in ("zlib", "yaml-cpp", "spdlog", "fmt"):
+        arm_pkg = conan_package_folder(arm_generators, optional_pkg, required=False)
+        if arm_pkg and any((arm_pkg / "lib").glob("*.a")):
+            x86_pkg = conan_package_folder(x86_generators, optional_pkg)
+            lipo_static_libraries(optional_pkg, arm_pkg, x86_pkg, universal_lib_dir)
 
 
-shutil.rmtree("build", ignore_errors=True)
+if _truthy(os.environ.get("CLEAN_BUILD")):
+    shutil.rmtree("build", ignore_errors=True)
 
-print(f"Using OBS location: {obs_dir}")
+print(f"Using OBS location: {obs_dir} (BUILD_RELAY={'true' if build_relay else 'false'})")
 
 install_required_packages()
-install_dependencies(Path(".deps"))
+write_local_conan_profile()
+install_dependencies(Path(".deps"), architecture="universal" if current_platform == "darwin" else None)
 run_conan_install("Release")
 
 if current_platform == "darwin":
     run_conan_install("Release", arch="x86_64", output_folder="build/Release-x86_64")
     create_macos_universal_libraries()
 
-disable_debug = os.environ.get("DISABLE_DEBUG", "").lower()
-if disable_debug not in ("true", "1", "yes", "on"):
+if not _truthy(os.environ.get("DISABLE_DEBUG")):
     run_conan_install("Debug")
