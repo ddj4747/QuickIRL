@@ -14,6 +14,7 @@ struct RelayConfig {
 	uint16_t rtcpPort{8001};
 	uint16_t rtmpPort{1935};
 	uint16_t webRtcPort{8889};
+	uint16_t webRtcUdpPort{8189};
 	uint16_t moqPort{8892};
 	uint16_t moqQuicPort{8893};
 	uint16_t mediaApiPort{9997};

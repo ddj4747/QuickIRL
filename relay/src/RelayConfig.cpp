@@ -7,9 +7,15 @@
 #include <QSaveFile>
 #include <yaml-cpp/yaml.h>
 
+#include <array>
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
+
+namespace {
+constexpr qint64 c_maxConfigBytes = 64 * 1024;
+}
 
 bool RelayConfig::load(const QString &directory, RelayConfig &config, QString &error) {
 	const QDir configDir(directory);
@@ -35,6 +41,7 @@ ports:
   rtcp: 8001
   rtmp: 1935
   webrtc: 8889
+  webrtc_udp: 8189
   moq: 8892
   moq_quic: 8893
   media_api: 9997
@@ -53,6 +60,11 @@ ports:
 		return false;
 	}
 
+	if (file.size() > c_maxConfigBytes) {
+		error = QStringLiteral("Configuration file %1 exceeds %2 bytes").arg(path).arg(c_maxConfigBytes);
+		return false;
+	}
+
 	const QByteArray contents = file.readAll();
 
 	if (file.error() != QFileDevice::NoError) {
@@ -67,6 +79,7 @@ ports:
 		{"srt", &RelayConfig::srtPort},           {"rtsp", &RelayConfig::rtspPort},
 		{"rtp", &RelayConfig::rtpPort},           {"rtcp", &RelayConfig::rtcpPort},
 		{"rtmp", &RelayConfig::rtmpPort},         {"webrtc", &RelayConfig::webRtcPort},
+		{"webrtc_udp", &RelayConfig::webRtcUdpPort},
 		{"moq", &RelayConfig::moqPort},           {"moq_quic", &RelayConfig::moqQuicPort},
 		{"media_api", &RelayConfig::mediaApiPort}};
 
@@ -80,7 +93,7 @@ ports:
 		}
 
 		std::set<std::string> seen;
-		const QRegularExpression integerPattern(QStringLiteral("^[0-9]+$"));
+		static const QRegularExpression integerPattern(QStringLiteral("^[0-9]+$"));
 
 		for (YAML::const_iterator entry = root["ports"].begin(); entry != root["ports"].end(); ++entry) {
 			if (!entry->first.IsScalar() || !entry->second.IsScalar()) {
@@ -112,6 +125,53 @@ ports:
 	} catch (const YAML::Exception &exception) {
 		error = QStringLiteral("Invalid YAML in %1: %2").arg(path, QString::fromUtf8(exception.what()));
 		return false;
+	}
+
+	if (parsed.rtpPort % 2 != 0 || parsed.rtcpPort != parsed.rtpPort + 1) {
+		error = QStringLiteral("MediaMTX requires an even RTP port and the next port for RTCP in %1").arg(path);
+		return false;
+	}
+
+	const std::array<std::pair<const char *, uint16_t>, 8> tcpPorts = {{
+		{"api", parsed.apiPort},
+		{"obs_control", parsed.obsControlPort},
+		{"srtla_srt", parsed.srtlaSrtPort}, // go-irl broker control on loopback
+		{"rtsp", parsed.rtspPort},
+		{"rtmp", parsed.rtmpPort},
+		{"webrtc", parsed.webRtcPort},
+		{"moq", parsed.moqPort},
+		{"media_api", parsed.mediaApiPort},
+	}};
+	std::map<uint16_t, const char *> usedTcp;
+	for (const auto &[name, port] : tcpPorts) {
+		const auto [it, inserted] = usedTcp.emplace(port, name);
+		if (!inserted) {
+			error = QStringLiteral("TCP port conflict on %1 between '%2' and '%3' in %4")
+					.arg(port)
+					.arg(QString::fromLatin1(it->second), QString::fromLatin1(name), path);
+			return false;
+		}
+	}
+
+	const std::array<std::pair<const char *, uint16_t>, 8> udpPorts = {{
+		{"srtla", parsed.srtlaPort},
+		{"srtla_srt", parsed.srtlaSrtPort},
+		{"srt", parsed.srtPort},
+		{"rtp", parsed.rtpPort},
+		{"rtcp", parsed.rtcpPort},
+		{"webrtc_udp", parsed.webRtcUdpPort},
+		{"moq", parsed.moqPort},
+		{"moq_quic", parsed.moqQuicPort},
+	}};
+	std::map<uint16_t, const char *> usedUdp;
+	for (const auto &[name, port] : udpPorts) {
+		const auto [it, inserted] = usedUdp.emplace(port, name);
+		if (!inserted) {
+			error = QStringLiteral("UDP port conflict on %1 between '%2' and '%3' in %4")
+					.arg(port)
+					.arg(QString::fromLatin1(it->second), QString::fromLatin1(name), path);
+			return false;
+		}
 	}
 
 	config = parsed;
