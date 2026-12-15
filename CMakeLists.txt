@@ -100,16 +100,15 @@ if(DEFINED USER_PLUGIN_OBS_LOCATION)
     )
   elseif(APPLE)
     set(OBS_PROGRAM_PATH "${USER_PLUGIN_OBS_LOCATION}/OBS.app/Contents/MacOS/OBS")
-    set(OBS_PLUGIN_DEST "$ENV{HOME}/Library/Application Support/obs-studio/plugins/${CMAKE_PROJECT_NAME}/bin")
-    set(OBS_PLUGIN_DATA_DEST "$ENV{HOME}/Library/Application Support/obs-studio/plugins/${CMAKE_PROJECT_NAME}/data")
+    set(OBS_PLUGIN_DEST "$ENV{HOME}/Library/Application Support/obs-studio/plugins")
 
     add_custom_target(
       run
       COMMAND ${CMAKE_COMMAND} -E make_directory "${OBS_PLUGIN_DEST}"
-      COMMAND ${CMAKE_COMMAND} -E make_directory "${OBS_PLUGIN_DATA_DEST}"
-      COMMAND ${CMAKE_COMMAND} -E remove -f "${OBS_PLUGIN_DEST}/$<TARGET_FILE_NAME:${CMAKE_PROJECT_NAME}>"
-      COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${CMAKE_PROJECT_NAME}>" "${OBS_PLUGIN_DEST}/"
-      COMMAND ${CMAKE_COMMAND} -E copy_directory "${PLUGIN_RUNDIR_DATA}" "${OBS_PLUGIN_DATA_DEST}"
+      COMMAND ${CMAKE_COMMAND} -E rm -rf "${OBS_PLUGIN_DEST}/$<TARGET_BUNDLE_DIR_NAME:${CMAKE_PROJECT_NAME}>"
+      COMMAND
+        ${CMAKE_COMMAND} -E copy_directory "$<TARGET_BUNDLE_DIR:${CMAKE_PROJECT_NAME}>"
+        "${OBS_PLUGIN_DEST}/$<TARGET_BUNDLE_DIR_NAME:${CMAKE_PROJECT_NAME}>"
       COMMAND "${OBS_PROGRAM_PATH}"
       COMMENT "Deploying plugin and launching OBS..."
       DEPENDS ${CMAKE_PROJECT_NAME}
