@@ -11,6 +11,7 @@
 #include <ConnectionHandler.h>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -115,12 +116,22 @@ private:
 				     bool show);
 	void scheduleAppQrCodes(bool show) const;
 
+	struct Lifetime {
+		std::recursive_mutex mutex;
+		bool alive{true};
+		uint64_t generation{0};
+	};
+
+	// Wraps a handler slot so it only runs while this source is alive and the handler is still current.
+	template<typename... Args> auto guarded(void (PluginSource::*method)(Args...));
+	template<typename Handler> void connectHandlerSignals(Handler *handler);
+
 	obs_source_t *m_source = nullptr;
-	uint32_t m_width{1280};
-	uint32_t m_height{720};
-	std::atomic<uint64_t> m_videoSize{0};
+	std::shared_ptr<Lifetime> m_lifetime{std::make_shared<Lifetime>()};
+	std::atomic<uint64_t> m_videoSize{(1280ULL << 32) | 720ULL};
 	bool m_activated{false};
 	bool m_running{false};
+	bool m_destroying{false};
 	std::string m_streamId;
 	std::string m_streamUrl;
 	int m_srtLatencyMs{c_defaultSrtLatencyMs};
@@ -132,6 +143,7 @@ private:
 	SRT_FrameReceiver *m_frameReceiver{nullptr};
 	mutable std::mutex m_frameReceiverMutex;
 	StreamHandler *m_streamHandler{nullptr};
+	std::string m_streamHandlerStreamId;
 
 	std::map<AVCodecID, std::vector<DecoderInfo>> m_decoderInfos;
 	std::map<AVCodecID, const AVCodec *> m_selectedCodecs;

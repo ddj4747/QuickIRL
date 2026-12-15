@@ -19,7 +19,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-module.h>
 #include <plugin-support.h>
 #include <obs-frontend-api.h>
-#include <QMainWindow>
+#include <atomic>
 
 #include <EventManager.h>
 #include <PluginFrontend.h>
@@ -31,15 +31,21 @@ OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
 namespace {
-bool g_shutdownPrepared = false;
+std::atomic<bool> g_shutdownPrepared{false};
+std::atomic<bool> g_frontendCallbackRegistered{false};
 
 void on_frontend_event(obs_frontend_event event, void *);
 
+void unregister_frontend_callback() {
+	if (g_frontendCallbackRegistered.exchange(false)) {
+		obs_frontend_remove_event_callback(on_frontend_event, nullptr);
+	}
+}
+
 void prepare_shutdown() {
-	if (g_shutdownPrepared) {
+	if (g_shutdownPrepared.exchange(true)) {
 		return;
 	}
-	g_shutdownPrepared = true;
 
 	PluginSource::prepareForShutdown();
 
@@ -57,7 +63,7 @@ void on_frontend_event(const obs_frontend_event event, void *) {
 		prepare_shutdown();
 	} else if (event == OBS_FRONTEND_EVENT_EXIT) {
 		prepare_shutdown();
-		obs_frontend_remove_event_callback(on_frontend_event, nullptr);
+		unregister_frontend_callback();
 		PluginFrontend::stop();
 	}
 }
@@ -65,19 +71,21 @@ void on_frontend_event(const obs_frontend_event event, void *) {
 
 bool obs_module_load(void) {
 	if (!API_Endpoint::getInstance().start()) {
-		return false;
+		obs_log(LOG_ERROR, "API endpoint failed to start; continuing without local web panel");
 	}
 
 	PluginSource::registerType();
 	PluginInfoSource::registerType();
 
 	obs_frontend_add_event_callback(on_frontend_event, nullptr);
+	g_frontendCallbackRegistered.store(true);
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	return true;
 }
 
 void obs_module_unload(void) {
 	prepare_shutdown();
+	unregister_frontend_callback();
 
 	if (PluginFrontend::isRunning()) {
 		PluginFrontend::stop();
