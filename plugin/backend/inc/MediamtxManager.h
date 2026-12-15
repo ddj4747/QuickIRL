@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <set>
 #include <string>
 
 #ifndef NO_DISCARD
@@ -58,15 +59,21 @@ private:
 		std::string ip{};
 	};
 
-	void onProcessStarted();
+	struct InputEntry {
+		StreamProtocol protocol{};
+		QString mediaPath{};
+		bool available{false};
+	};
+
 	void onProcessErrorOccurred(QProcess::ProcessError error);
 	void onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
 	void readProcessOutput();
 	void handleOutputLine(const QByteArray &line);
 	void setInputAvailability(const std::string &streamId, bool available);
 	void addInputWhenReady(const std::string &streamId, StreamProtocol protocol, const std::string &ip);
+	void sendDeleteRequest(const std::string &name, StreamProtocol protocol, bool emitRemovedSignal);
 	void flushPendingInputs();
-	void terminateProcess();
+	void updateStatusTimerState();
 	void cleanupProcess();
 	static QString pathName(const std::string &streamId, StreamProtocol protocol);
 	void pollInputAvailability();
@@ -75,7 +82,8 @@ private:
 	QByteArray m_stdoutBuffer;
 	QNetworkAccessManager *m_networkAccessManager{nullptr};
 	std::deque<PendingInput> m_pendingInputs;
-	std::map<std::string, std::pair<StreamProtocol, bool>> m_inputs;
+	std::set<std::string> m_inFlightAdds;
+	std::map<std::string, InputEntry> m_inputs;
 	QTimer *m_inputStatusTimer{nullptr};
 	uint64_t m_statusPollGeneration{0};
 	bool m_statusPollPending{false};
