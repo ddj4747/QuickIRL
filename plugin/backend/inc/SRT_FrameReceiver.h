@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <functional>
 #include <memory>
@@ -122,8 +123,8 @@ public:
 				   std::string host = "127.0.0.1", Transport transport = Transport::SRT);
 	~SRT_FrameReceiver();
 
-	void connectReceiver(std::function<void(obs_source_frame)> &&frameCallback,
-			     std::function<void(obs_source_audio)> &&audioCallback);
+	void connectReceiver(std::function<void(const obs_source_frame &)> &&frameCallback,
+			     std::function<void(const obs_source_audio &)> &&audioCallback);
 	void disconnectReceiver();
 
 	NO_DISCARD bool active();
@@ -158,13 +159,13 @@ private:
 	static AVPixelFormat selectHardwareFormat(AVCodecContext *codecContext, const AVPixelFormat *formats);
 	bool transferHardwareFrame(AVFrame *input, AVFrame *&output, bool &unmapAfterUse);
 	void drainVideoFrames(AVFrame *frame, bool &videoDecodedSinceOpen, int packetSize,
-			      bool &reconnectWithSoftwareDecoder, int &receiveErrors);
+			      bool &reconnectWithSoftwareDecoder, int &receiveErrors, int &lastReceiveError);
 	void drainAudioFrames(AVFrame *frame);
 	bool recoverVideoDecoder(int lastError, bool &reconnectWithSoftwareDecoder);
 	std::optional<uint64_t> computePresentationTimestamp(const AVFrame *frame, int streamIdx, bool isVideo);
 	void logRateLimitedDecodeError(const char *action, int errorCode, uint64_t &lastLogNs);
-	void flushVideoDecoder();
-	void flushAudioDecoder();
+	void flushVideoDecoder(AVFrame *frame, const std::stop_token &token);
+	void flushAudioDecoder(AVFrame *frame, const std::stop_token &token);
 	void submitFrame(AVFrame *frame);
 	void submitAudio(AVFrame *frame);
 	static bool geometryAllowed(int width, int height);
@@ -176,7 +177,6 @@ private:
 
 	static int ffmpegInterruptCallback(void *opaque);
 	static void logFfmpegError(int level, const char *action, int errorCode);
-	static void ffmpegLog(void *ptr, int level, const char *fmt, va_list vl);
 	static video_format ffmpegToObsFormat(AVPixelFormat format);
 	static audio_format ffmpegToObsAudioFormat(AVSampleFormat format);
 	static speaker_layout ffmpegToObsSpeakers(int channels);
@@ -191,8 +191,8 @@ private:
 	static constexpr int c_maxHeight = 4096;
 	static constexpr int64_t c_maxPixels = 3840LL * 2160;
 
-	std::function<void(obs_source_frame)> m_frameCallback;
-	std::function<void(obs_source_audio)> m_audioCallback;
+	std::function<void(const obs_source_frame &)> m_frameCallback;
+	std::function<void(const obs_source_audio &)> m_audioCallback;
 
 	std::string m_streamID;
 	std::string m_host;
@@ -200,7 +200,8 @@ private:
 	Transport m_transport{Transport::SRT};
 
 	std::mutex m_mutex;
-	std::mutex m_callbackMutex;
+	std::mutex m_retryMutex;
+	std::condition_variable_any m_retryCv;
 
 	std::atomic<bool> m_active{false};
 	std::atomic<bool> m_interruptStop{false};
@@ -223,11 +224,13 @@ private:
 	bool m_loggedHardwareFrameTransfer = false;
 	bool m_forceSoftwareVideoDecoder = false;
 	bool m_audioDecoderFailed = false;
+	unsigned int m_discoveredStreamCount = 0;
 	SwsContextPtr m_swsContext;
 	ScaledBuffer m_scaledBuffer;
 	SwrContextPtr m_swrContext;
 	ConvertedAudio m_convertedAudio;
 	AVSampleFormat m_swrSrcFormat = AV_SAMPLE_FMT_NONE;
+	AVChannelLayout m_swrSrcLayout{};
 
 	int m_swrSrcRate = 0;
 	int m_swrSrcChannels = 0;
