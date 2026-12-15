@@ -160,6 +160,7 @@ endfunction()
 
 # target_add_resource: Helper function to add a specific resource to a bundle
 function(target_add_resource target resource)
+  cmake_parse_arguments(_TAR "EXECUTABLE" "" "" ${ARGN})
   message(DEBUG "Add resource ${resource} to target ${target}...")
 
   set(_rel_dir "")
