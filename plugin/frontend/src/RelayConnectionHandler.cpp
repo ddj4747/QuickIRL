@@ -2,18 +2,19 @@
 
 #include <RelayConnectionHandler.h>
 #include <PluginFrontend.h>
+#include <StreamKey.h>
 #include <plugin-support.h>
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointer>
-#include <QRegularExpression>
 #include <QThreadPool>
 #include <QTimer>
 #include <QUrlQuery>
 #include <httplib/httplib.h>
 #include <magic_enum/magic_enum.hpp>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -32,6 +33,8 @@ struct RelayResponse {
 
 constexpr int c_longPollWaitMs = 25000;
 constexpr std::chrono::milliseconds c_fallbackPollInterval(250);
+constexpr std::chrono::milliseconds c_errorBackoffMin(250);
+constexpr std::chrono::milliseconds c_errorBackoffMax(10000);
 constexpr std::chrono::milliseconds c_fastResponseThreshold(200);
 
 std::string relayOrigin(const QUrl &url) {
@@ -134,7 +137,7 @@ RelayConnectionHandler::~RelayConnectionHandler() {
 void RelayConnectionHandler::start(const std::string &streamId, const StreamProtocol protocol) {
 	obs_data_t *const settings = PluginFrontend::acquireSettingsObject();
 	QString relayAddress = QString::fromUtf8(obs_data_get_string(settings, "relayServerUrl")).trimmed();
-	m_apiKey = QByteArray(obs_data_get_string(settings, "relayServerApiKey")).trimmed();
+	const QByteArray apiKey = QByteArray(obs_data_get_string(settings, "relayServerApiKey")).trimmed();
 	obs_data_release(settings);
 
 	if (relayAddress.isEmpty()) {
@@ -162,16 +165,34 @@ void RelayConnectionHandler::start(const std::string &streamId, const StreamProt
 		return;
 	}
 
-	if (m_apiKey.isEmpty()) {
+	if (apiKey.isEmpty()) {
 		emit streamError(QString::fromStdString(streamId),
 				 QStringLiteral("Enter the relay server API key in the plugin connection settings."));
 
 		return;
 	}
 
+	if (!stream_key::isValid(streamId)) {
+		emit streamError(QString::fromStdString(streamId),
+				 QStringLiteral("To stream through a relay, the Stream ID must be %1.")
+					 .arg(QString::fromLatin1(stream_key::c_rule)));
+
+		return;
+	}
+
+	if (m_running || m_feedCreated) {
+		stop();
+	}
+
+	m_apiKey = apiKey;
+
 	QUrl url(urlInput);
 	url.setScheme(scheme.toLower());
-	url.setPath(url.path().trimmed().remove(QRegularExpression(QStringLiteral("/+$"))) + QStringLiteral("/feeds"));
+	QString cleanPath = url.path().trimmed();
+	while (cleanPath.endsWith(QLatin1Char('/'))) {
+		cleanPath.chop(1);
+	}
+	url.setPath(cleanPath + QStringLiteral("/feeds"));
 	m_feedUrl = url;
 
 	QJsonObject body;
@@ -233,11 +254,16 @@ void RelayConnectionHandler::sendStartRequest() {
 					return;
 				}
 
-				const std::string &detail = response.error.empty() ? response.body : response.error;
+				const std::string &rawDetail = response.error.empty() ? response.body : response.error;
+				QString detail = QString::fromStdString(rawDetail);
+				const QJsonObject errorBody = QJsonDocument::fromJson(detail.toUtf8()).object();
+				if (errorBody.value(QStringLiteral("error")).isString()) {
+					detail = errorBody.value(QStringLiteral("error")).toString();
+				}
 				emit self->streamError(QString::fromStdString(streamId),
 						       QStringLiteral("Relay feed request failed (%1): %2")
 							       .arg(response.status)
-							       .arg(QString::fromStdString(detail).trimmed()));
+							       .arg(detail.trimmed()));
 
 				return;
 			}
@@ -287,20 +313,38 @@ void RelayConnectionHandler::startAvailabilityWatcher() {
 
 	watcher->thread = std::jthread([watcher, self, generation, feedUrl, authHeader, streamKey]() {
 		const httplib::Headers headers{{"Authorization", authHeader}};
-		bool knownAvailable = false;
-
-		while (!watcher->stopping.load()) {
+		auto makeTarget = [&](const bool known) -> std::string {
 			QUrl pollUrl(feedUrl);
 			QUrlQuery query;
 			query.addQueryItem(QStringLiteral("streamKey"), streamKey);
 			query.addQueryItem(QStringLiteral("knownAvailable"),
-					   knownAvailable ? QStringLiteral("1") : QStringLiteral("0"));
+					   known ? QStringLiteral("1") : QStringLiteral("0"));
 			query.addQueryItem(QStringLiteral("waitMs"), QString::number(c_longPollWaitMs));
 			pollUrl.setQuery(query);
+			return pollUrl.path(QUrl::FullyEncoded).toStdString() + "?" +
+			       pollUrl.query(QUrl::FullyEncoded).toStdString();
+		};
+		const std::string targetUnavailable = makeTarget(false);
+		const std::string targetAvailable = makeTarget(true);
 
-			const std::string requestTarget = pollUrl.path(QUrl::FullyEncoded).toStdString() + "?" +
-							  pollUrl.query(QUrl::FullyEncoded).toStdString();
+		const auto reportError = [self, generation, streamKey](const QString &message) {
+			QMetaObject::invokeMethod(
+				QCoreApplication::instance(),
+				[self, generation, streamKey, message]() {
+					if (self && self->m_running && self->m_generation == generation) {
+						self->setAvailable(false);
+						emit self->streamError(streamKey, message);
+					}
+				},
+				Qt::QueuedConnection);
+		};
 
+		bool knownAvailable = false;
+		std::chrono::milliseconds errorBackoff = c_errorBackoffMin;
+		int consecutiveErrors = 0;
+
+		while (!watcher->stopping.load()) {
+			const std::string &requestTarget = knownAvailable ? targetAvailable : targetUnavailable;
 			const std::chrono::steady_clock::time_point startedAt = std::chrono::steady_clock::now();
 			const httplib::Result result = watcher->client.Get(requestTarget, headers);
 			const std::chrono::milliseconds elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -311,9 +355,36 @@ void RelayConnectionHandler::startAvailabilityWatcher() {
 			}
 
 			if (!result || result->status != 200) {
-				watcher->waitBeforeNextRequest(c_fallbackPollInterval);
+				++consecutiveErrors;
+				if (consecutiveErrors == 1) {
+					obs_log(LOG_WARNING, "Relay availability poll failed (status=%d, err=%s)",
+						result ? result->status : 0,
+						result ? "http" : httplib::to_string(result.error()).c_str());
+				}
+				if (result && result->status == 401) {
+					reportError(QStringLiteral(
+						"The relay rejected the API key. Check the key in the plugin connection settings."));
+					break;
+				}
+				if (knownAvailable && consecutiveErrors >= 3) {
+					knownAvailable = false;
+					QMetaObject::invokeMethod(
+						QCoreApplication::instance(),
+						[self, generation]() {
+							if (self && self->m_running &&
+							    self->m_generation == generation) {
+								self->setAvailable(false);
+							}
+						},
+						Qt::QueuedConnection);
+				}
+				watcher->waitBeforeNextRequest(errorBackoff);
+				errorBackoff = std::min(errorBackoff * 2, c_errorBackoffMax);
 				continue;
 			}
+
+			consecutiveErrors = 0;
+			errorBackoff = c_errorBackoffMin;
 
 			bool available = false;
 			const QJsonArray feeds =
@@ -323,6 +394,11 @@ void RelayConnectionHandler::startAvailabilityWatcher() {
 				const QJsonObject entry = feed.toObject();
 
 				if (entry.value(QStringLiteral("streamKey")).toString() == streamKey) {
+					if (entry.value(QStringLiteral("status")).toString() == QStringLiteral("failed")) {
+						reportError(entry.value(QStringLiteral("error")).toString(
+							QStringLiteral("Relay feed failed.")));
+						return;
+					}
 					available = entry.value(QStringLiteral("available")).toBool();
 					break;
 				}
@@ -368,7 +444,7 @@ void RelayConnectionHandler::setAvailable(const bool available) {
 }
 
 void RelayConnectionHandler::stop() {
-	if (!m_running) {
+	if (!m_running && !m_feedCreated) {
 		return;
 	}
 
