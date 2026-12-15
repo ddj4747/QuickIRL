@@ -32,6 +32,7 @@ private:
 
 	void registerEndpoints() const;
 	bool authorize(const httplib::Request &req, httplib::Response &res) const;
+	void updatePortForwarderState(bool enabled);
 
 	std::thread m_httpThread;
 	std::atomic<bool> m_stopping{false};

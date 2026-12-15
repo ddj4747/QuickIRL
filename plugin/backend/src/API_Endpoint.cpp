@@ -128,10 +128,12 @@ bool API_Endpoint::start() {
 		}
 	}
 
+	bool initialEnabled = true;
 	{
 		std::lock_guard<std::mutex> lock(m_authMutex);
 		m_accessKey = obs_helpers::toStdString(accessKey);
 		m_enabled = obs_data_get_bool(settings, "webPanelEnabled");
+		initialEnabled = m_enabled;
 	}
 
 	obs_data_release(settings);
@@ -166,13 +168,18 @@ bool API_Endpoint::start() {
 	m_portForwarder = std::make_unique<PortForwarder>(getPort(), PortForwarder::Protocol::TCP);
 	QObject::connect(m_portForwarder.get(), &PortForwarder::availabilityChanged, m_portForwarder.get(),
 			 [this](const bool available) {
-				 if (available && m_portForwarder && !m_portForwarder->isForwarded()) {
+				 bool enabled = false;
+				 {
+					 std::lock_guard<std::mutex> lock(m_authMutex);
+					 enabled = m_enabled;
+				 }
+				 if (enabled && available && m_portForwarder && !m_portForwarder->isForwarded()) {
 					 obs_log(LOG_INFO, "UPnP became available; forwarding API endpoint port %u.",
 						 getPort());
 					 m_portForwarder->forward();
 				 }
 			 });
-	if (PortForwarder::isForwardingPossible()) {
+	if (initialEnabled && PortForwarder::isForwardingPossible()) {
 		m_portForwarder->forward();
 	}
 
@@ -234,9 +241,27 @@ void API_Endpoint::setAccessKey(const std::string &accessKey) {
 	m_accessKey = accessKey;
 }
 
+void API_Endpoint::updatePortForwarderState(const bool enabled) {
+	if (!m_portForwarder) {
+		return;
+	}
+
+	if (enabled) {
+		if (PortForwarder::isForwardingPossible() && !m_portForwarder->isForwarded()) {
+			m_portForwarder->forward();
+		}
+	} else if (m_portForwarder->isForwarded()) {
+		m_portForwarder->close();
+	}
+}
+
 void API_Endpoint::setEnabled(const bool enabled) {
-	std::lock_guard<std::mutex> lock(m_authMutex);
-	m_enabled = enabled;
+	{
+		std::lock_guard<std::mutex> lock(m_authMutex);
+		m_enabled = enabled;
+	}
+
+	postToUiThread([this, enabled]() { updatePortForwarderState(enabled); });
 }
 
 uint16_t API_Endpoint::getPort() {
