@@ -144,6 +144,19 @@ build() {
   run_xcodebuild ${build_args}
   popd
 
+  if (( codesign )) && [[ ${CODESIGN_IDENT} != '-' ]] {
+    local plugin_bundle="${project_root}/build_macos/plugin/main/${config}/${product_name}.plugin"
+    if [[ -d ${plugin_bundle} ]] {
+      log_group "Codesigning nested executables in ${product_name}.plugin..."
+      for nested_bin in "${plugin_bundle}/Contents/Resources/go-irl" "${plugin_bundle}/Contents/Resources/mediamtx"; do
+        if [[ -f ${nested_bin} ]] {
+          codesign --force --options runtime --timestamp --sign "${CODESIGN_IDENT}" "${nested_bin}"
+        }
+      done
+      codesign --force --options runtime --timestamp --sign "${CODESIGN_IDENT}" "${plugin_bundle}"
+    }
+  }
+
   log_group "Installing ${product_name}..."
   cmake --install build_macos --config ${config} --prefix "${project_root}/release/${config}"
 
