@@ -45,6 +45,7 @@ void SRT_FrameReceiver::logFfmpegError(const int level, const char *action, cons
 video_format SRT_FrameReceiver::ffmpegToObsFormat(const AVPixelFormat format) {
 	switch (format) {
 	case AV_PIX_FMT_YUV420P:
+	case AV_PIX_FMT_YUVJ420P:
 		return VIDEO_FORMAT_I420;
 	case AV_PIX_FMT_NV12:
 		return VIDEO_FORMAT_NV12;
@@ -52,6 +53,34 @@ video_format SRT_FrameReceiver::ffmpegToObsFormat(const AVPixelFormat format) {
 		return VIDEO_FORMAT_YUY2;
 	case AV_PIX_FMT_UYVY422:
 		return VIDEO_FORMAT_UYVY;
+	case AV_PIX_FMT_YVYU422:
+		return VIDEO_FORMAT_YVYU;
+	case AV_PIX_FMT_YUV422P:
+	case AV_PIX_FMT_YUVJ422P:
+		return VIDEO_FORMAT_I422;
+	case AV_PIX_FMT_YUV444P:
+	case AV_PIX_FMT_YUVJ444P:
+		return VIDEO_FORMAT_I444;
+	case AV_PIX_FMT_YUVA420P:
+		return VIDEO_FORMAT_I40A;
+	case AV_PIX_FMT_YUVA422P:
+		return VIDEO_FORMAT_I42A;
+	case AV_PIX_FMT_YUVA444P:
+		return VIDEO_FORMAT_YUVA;
+	case AV_PIX_FMT_P010LE:
+		return VIDEO_FORMAT_P010;
+	case AV_PIX_FMT_YUV420P10LE:
+		return VIDEO_FORMAT_I010;
+	case AV_PIX_FMT_YUV422P10LE:
+		return VIDEO_FORMAT_I210;
+	case AV_PIX_FMT_BGRA:
+		return VIDEO_FORMAT_BGRA;
+	case AV_PIX_FMT_BGR0:
+		return VIDEO_FORMAT_BGRX;
+	case AV_PIX_FMT_RGBA:
+		return VIDEO_FORMAT_RGBA;
+	case AV_PIX_FMT_GRAY8:
+		return VIDEO_FORMAT_Y800;
 	default:
 		return VIDEO_FORMAT_NONE;
 	}
@@ -59,6 +88,10 @@ video_format SRT_FrameReceiver::ffmpegToObsFormat(const AVPixelFormat format) {
 
 audio_format SRT_FrameReceiver::ffmpegToObsAudioFormat(const AVSampleFormat format) {
 	switch (format) {
+	case AV_SAMPLE_FMT_U8P:
+		return AUDIO_FORMAT_U8BIT_PLANAR;
+	case AV_SAMPLE_FMT_U8:
+		return AUDIO_FORMAT_U8BIT;
 	case AV_SAMPLE_FMT_FLTP:
 		return AUDIO_FORMAT_FLOAT_PLANAR;
 	case AV_SAMPLE_FMT_FLT:
@@ -67,6 +100,10 @@ audio_format SRT_FrameReceiver::ffmpegToObsAudioFormat(const AVSampleFormat form
 		return AUDIO_FORMAT_16BIT_PLANAR;
 	case AV_SAMPLE_FMT_S16:
 		return AUDIO_FORMAT_16BIT;
+	case AV_SAMPLE_FMT_S32P:
+		return AUDIO_FORMAT_32BIT_PLANAR;
+	case AV_SAMPLE_FMT_S32:
+		return AUDIO_FORMAT_32BIT;
 	default:
 		return AUDIO_FORMAT_UNKNOWN;
 	}
@@ -119,12 +156,32 @@ const AVCodec *SRT_FrameReceiver::findSoftwareDecoder(const AVCodecID codecId) {
 }
 
 void SRT_FrameReceiver::setObsColorMetadata(obs_source_frame &obsFrame, const AVFrame *frame) {
-	const video_colorspace colorSpace =
-		frame->colorspace == AVCOL_SPC_SMPTE170M || frame->colorspace == AVCOL_SPC_BT470BG ? VIDEO_CS_601
-												   : VIDEO_CS_709;
-	const video_range_type range = frame->color_range == AVCOL_RANGE_JPEG ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL;
+	const auto pixFmt = static_cast<AVPixelFormat>(frame->format);
+	const bool isJpegPixFmt = pixFmt == AV_PIX_FMT_YUVJ420P || pixFmt == AV_PIX_FMT_YUVJ422P ||
+				  pixFmt == AV_PIX_FMT_YUVJ444P;
+
+	video_colorspace colorSpace = VIDEO_CS_709;
+	video_trc trc = VIDEO_TRC_DEFAULT;
+	if (frame->color_trc == AVCOL_TRC_SMPTE2084) {
+		colorSpace = VIDEO_CS_2100_PQ;
+		trc = VIDEO_TRC_PQ;
+	} else if (frame->color_trc == AVCOL_TRC_ARIB_STD_B67) {
+		colorSpace = VIDEO_CS_2100_HLG;
+		trc = VIDEO_TRC_HLG;
+	} else if (frame->colorspace == AVCOL_SPC_SMPTE170M || frame->colorspace == AVCOL_SPC_BT470BG) {
+		colorSpace = VIDEO_CS_601;
+	} else if (frame->colorspace == AVCOL_SPC_RGB) {
+		colorSpace = VIDEO_CS_SRGB;
+	}
+
+	const video_range_type range =
+		(frame->color_range == AVCOL_RANGE_JPEG ||
+		 (frame->color_range == AVCOL_RANGE_UNSPECIFIED && isJpegPixFmt))
+			? VIDEO_RANGE_FULL
+			: VIDEO_RANGE_PARTIAL;
 
 	obsFrame.full_range = range == VIDEO_RANGE_FULL;
+	obsFrame.trc = static_cast<uint8_t>(trc);
 	(void)video_format_get_parameters_for_format(colorSpace, range, obsFrame.format, obsFrame.color_matrix,
 						     obsFrame.color_range_min, obsFrame.color_range_max);
 }
@@ -1344,7 +1401,15 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 	const auto srcFormat = static_cast<AVPixelFormat>(frame->format);
 	const video_format directFmt = ffmpegToObsFormat(srcFormat);
 
-	if (directFmt != VIDEO_FORMAT_NONE) {
+	bool hasNegativeLinesize = false;
+	for (int i = 0; i < MAX_AV_PLANES; i++) {
+		if (frame->linesize[i] < 0) {
+			hasNegativeLinesize = true;
+			break;
+		}
+	}
+
+	if (directFmt != VIDEO_FORMAT_NONE && !hasNegativeLinesize) {
 		for (int i = 0; i < MAX_AV_PLANES; i++) {
 			obsFrame.data[i] = frame->data[i];
 			obsFrame.linesize[i] = static_cast<uint32_t>(frame->linesize[i]);
