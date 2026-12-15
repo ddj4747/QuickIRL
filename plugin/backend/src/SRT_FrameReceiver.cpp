@@ -950,9 +950,14 @@ std::optional<uint64_t> SRT_FrameReceiver::computePresentationTimestamp(const AV
 
 	if (!isVideo) {
 		uint64_t mappedNs = desiredNs;
-		if (m_lastAudioObsTs != 0 && mappedNs < m_lastAudioObsTs) {
+		if (m_lastAudioObsTs != 0 && mappedNs <= m_lastAudioObsTs) {
 			if (m_lastAudioObsTs - mappedNs > c_backwardsResetNs) {
 				mappedNs = defaultObsNs;
+			} else if (frame->sample_rate > 0 && frame->nb_samples > 0) {
+				const uint64_t frameDurNs = static_cast<uint64_t>(
+					av_rescale_q(frame->nb_samples, AVRational{1, frame->sample_rate},
+						     AVRational{1, 1000000000}));
+				mappedNs = m_lastAudioObsTs + std::max<uint64_t>(frameDurNs, 1ULL);
 			} else {
 				mappedNs = m_lastAudioObsTs + 1;
 			}
@@ -964,14 +969,10 @@ std::optional<uint64_t> SRT_FrameReceiver::computePresentationTimestamp(const AV
 
 	uint64_t mappedNs = desiredNs;
 	if (m_lastVideoObsTs != 0) {
-		uint64_t frameStepNs = m_estimatedVideoFrameNs;
 		if (m_lastVideoPtsNs != AV_NOPTS_VALUE && ptsNs > m_lastVideoPtsNs) {
 			const uint64_t ptsStepNs = static_cast<uint64_t>(ptsNs - m_lastVideoPtsNs);
 			if (ptsStepNs >= c_minVideoStepNs && ptsStepNs <= c_maxVideoStepNs) {
 				m_estimatedVideoFrameNs = ptsStepNs;
-				frameStepNs = ptsStepNs;
-			} else if (ptsStepNs < c_minVideoStepNs) {
-				frameStepNs = std::max<uint64_t>(ptsStepNs, 1ULL);
 			}
 		}
 
@@ -979,9 +980,9 @@ std::optional<uint64_t> SRT_FrameReceiver::computePresentationTimestamp(const AV
 			const uint64_t jumpNs = desiredNs - m_lastVideoObsTs;
 			if (jumpNs > c_maxVideoStepNs && jumpNs <= c_obsResetJumpNs) {
 				// libobs freezes source->last_frame_ts while async_frames is empty during a stall.
-				// A 100ms-2000ms forward timestamp jump would make OBS stall and permanently buffer
-				// that gap, so advance by one frame interval until either steady or >MAX_TS_VAR.
-				mappedNs = m_lastVideoObsTs + frameStepNs;
+				// Slew forward at c_maxVideoStepNs per frame so the gap converges back to audio
+				// within a few frames without triggering a single large jump that stalls OBS.
+				mappedNs = m_lastVideoObsTs + std::min(jumpNs, c_maxVideoStepNs);
 			}
 		} else if (m_lastVideoObsTs - desiredNs > c_backwardsResetNs) {
 			mappedNs = defaultObsNs;
