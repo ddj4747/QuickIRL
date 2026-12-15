@@ -103,8 +103,8 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	relayAddress->setText(QString::fromUtf8(obs_data_get_string(settings, "relayServerUrl")));
 	relayApiKey->setText(QString::fromUtf8(obs_data_get_string(settings, "relayServerApiKey")));
 
-	const auto refreshAvailability = [settings, upnpButton, relayButton, portForwardingButton, relaySettings,
-					  upnpUnavailable, manualForwardingUnavailable]() {
+	m_refreshAvailability = [settings, upnpButton, relayButton, portForwardingButton, relaySettings,
+				 upnpUnavailable, manualForwardingUnavailable]() {
 		if (!PluginFrontend::isRunning()) {
 			return;
 		}
@@ -136,7 +136,7 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 		manualForwardingUnavailable->setVisible(portForwardingButton->isChecked());
 	};
 
-	refreshAvailability();
+	m_refreshAvailability();
 
 	connect(connectionMethods, &QButtonGroup::idClicked, this,
 		[this, settings, relaySettings, relayButton, manualForwardingUnavailable](const int id) {
@@ -150,33 +150,33 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 			manualForwardingUnavailable->setVisible(id == 2);
 			saveConnectionSettings();
 		});
-	QTimer *const relaySettingsSaveTimer = new QTimer(generalTab);
-	relaySettingsSaveTimer->setSingleShot(true);
-	relaySettingsSaveTimer->setInterval(500);
-	connect(relaySettingsSaveTimer, &QTimer::timeout, this, [this]() {
+	m_relaySettingsSaveTimer = new QTimer(generalTab);
+	m_relaySettingsSaveTimer->setSingleShot(true);
+	m_relaySettingsSaveTimer->setInterval(500);
+	connect(m_relaySettingsSaveTimer, &QTimer::timeout, this, [this]() {
 		if (PluginFrontend::isRunning()) {
 			saveConnectionSettings();
 		}
 	});
 
-	connect(relayAddress, &QLineEdit::textChanged, this, [settings, relaySettingsSaveTimer](const QString &text) {
+	connect(relayAddress, &QLineEdit::textChanged, this, [this, settings](const QString &text) {
 		if (!PluginFrontend::isRunning()) {
 			return;
 		}
 
 		obs_data_set_string(settings, "relayServerUrl", text.toUtf8().constData());
-		relaySettingsSaveTimer->start();
+		m_relaySettingsSaveTimer->start();
 	});
-	connect(relayApiKey, &QLineEdit::textChanged, this, [settings, relaySettingsSaveTimer](const QString &text) {
+	connect(relayApiKey, &QLineEdit::textChanged, this, [this, settings](const QString &text) {
 		if (!PluginFrontend::isRunning()) {
 			return;
 		}
 
 		obs_data_set_string(settings, "relayServerApiKey", text.toUtf8().constData());
-		relaySettingsSaveTimer->start();
+		m_relaySettingsSaveTimer->start();
 	});
-	const auto saveRelaySettings = [this, relaySettingsSaveTimer]() {
-		relaySettingsSaveTimer->stop();
+	const auto saveRelaySettings = [this]() {
+		m_relaySettingsSaveTimer->stop();
 		if (PluginFrontend::isRunning()) {
 			saveConnectionSettings();
 		}
@@ -184,9 +184,13 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	connect(relayAddress, &QLineEdit::editingFinished, this, saveRelaySettings);
 	connect(relayApiKey, &QLineEdit::editingFinished, this, saveRelaySettings);
 
-	QTimer *const availabilityTimer = new QTimer(generalTab);
-	connect(availabilityTimer, &QTimer::timeout, generalTab, refreshAvailability);
-	availabilityTimer->start(std::chrono::seconds(1));
+	m_availabilityTimer = new QTimer(generalTab);
+	m_availabilityTimer->setInterval(std::chrono::seconds(1));
+	connect(m_availabilityTimer, &QTimer::timeout, this, [this]() {
+		if (m_refreshAvailability) {
+			m_refreshAvailability();
+		}
+	});
 
 	// Scene Switcher tab
 	QVBoxLayout *const sceneSwitcherLayout = new QVBoxLayout(sceneSwitcherTab);
@@ -348,8 +352,19 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	setLayout(m_mainLayout);
 
 	m_sourceEditSignalKey = obs_helpers::connectSourceEditSignals([this](const calldata_t *cd) {
-		const char *prev = cd ? calldata_string(cd, "prev_name") : nullptr;
-		const char *next = cd ? calldata_string(cd, "new_name") : nullptr;
+		if (!cd) {
+			return;
+		}
+		auto *source = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
+		if (source) {
+			const char *id = obs_source_get_id(source);
+			if (!id || strcmp(id, PluginSource::id()) != 0) {
+				return;
+			}
+		}
+
+		const char *prev = calldata_string(cd, "prev_name");
+		const char *next = calldata_string(cd, "new_name");
 		const QString previousName = prev ? QString::fromUtf8(prev) : QString();
 		const QString nextName = next ? QString::fromUtf8(next) : QString();
 
@@ -370,7 +385,8 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	});
 
 	obs_frontend_add_event_callback(onFrontendEvent, this);
-	m_sceneSwitcherTimer->start();
+	refreshCurrentSceneName();
+	updateSceneSwitcherTimerState();
 }
 
 PluginSettingsWindow::~PluginSettingsWindow() {
@@ -383,6 +399,18 @@ void PluginSettingsWindow::prepareForShutdown() {
 	}
 	m_shutdownPrepared = true;
 
+	if (m_availabilityTimer) {
+		m_availabilityTimer->stop();
+	}
+	if (m_refreshSourcesTimer) {
+		m_refreshSourcesTimer->stop();
+	}
+	if (m_relaySettingsSaveTimer && m_relaySettingsSaveTimer->isActive()) {
+		m_relaySettingsSaveTimer->stop();
+		if (PluginFrontend::isRunning()) {
+			saveConnectionSettings();
+		}
+	}
 	if (m_sceneSwitcherTimer) {
 		m_sceneSwitcherTimer->stop();
 	}
@@ -396,6 +424,30 @@ void PluginSettingsWindow::prepareForShutdown() {
 	obs_frontend_remove_event_callback(onFrontendEvent, this);
 }
 
+void PluginSettingsWindow::updateSceneSwitcherTimerState() {
+	if (!m_sceneSwitcherTimer) {
+		return;
+	}
+
+	if (!m_shutdownPrepared && (m_sceneSwitcherEnabled || isVisible())) {
+		if (!m_sceneSwitcherTimer->isActive()) {
+			m_sceneSwitcherTimer->start();
+		}
+	} else if (m_sceneSwitcherTimer->isActive()) {
+		m_sceneSwitcherTimer->stop();
+	}
+}
+
+void PluginSettingsWindow::refreshCurrentSceneName() {
+	if (obs_source_t *const currentScene = obs_frontend_get_current_scene()) {
+		const char *const currentName = obs_source_get_name(currentScene);
+		m_currentSceneName = currentName ? QString::fromUtf8(currentName) : QString();
+		obs_source_release(currentScene);
+	} else {
+		m_currentSceneName.clear();
+	}
+}
+
 void PluginSettingsWindow::setSceneSwitcherEnabled(const bool enabled) {
 	const bool changed = (m_sceneSwitcherEnabled != enabled);
 	m_sceneSwitcherEnabled = enabled;
@@ -405,6 +457,7 @@ void PluginSettingsWindow::setSceneSwitcherEnabled(const bool enabled) {
 		m_sceneSwitcherEnabledButton->setChecked(enabled);
 	}
 	updateSceneSwitcherToggleButton();
+	updateSceneSwitcherTimerState();
 
 	if (changed) {
 		emit sceneSwitcherEnabledChanged(enabled);
@@ -421,12 +474,36 @@ bool PluginSettingsWindow::isSceneSwitcherEnabled() const {
 	return m_sceneSwitcherEnabled;
 }
 
+void PluginSettingsWindow::showEvent(QShowEvent *event) {
+	QWidget::showEvent(event);
+	if (!m_shutdownPrepared) {
+		if (m_refreshAvailability) {
+			m_refreshAvailability();
+		}
+		if (m_availabilityTimer) {
+			m_availabilityTimer->start();
+		}
+	}
+	updateSceneSwitcherTimerState();
+	evaluateSceneSwitcher();
+}
+
 void PluginSettingsWindow::hideEvent(QHideEvent *event) {
+	if (m_availabilityTimer) {
+		m_availabilityTimer->stop();
+	}
+	if (m_relaySettingsSaveTimer && m_relaySettingsSaveTimer->isActive()) {
+		m_relaySettingsSaveTimer->stop();
+		if (PluginFrontend::isRunning()) {
+			saveConnectionSettings();
+		}
+	}
 	if (m_sceneSwitcherSaveTimer && m_sceneSwitcherSaveTimer->isActive()) {
 		m_sceneSwitcherSaveTimer->stop();
 		saveSceneSwitcherSettings();
 	}
 	QWidget::hideEvent(event);
+	updateSceneSwitcherTimerState();
 }
 
 void PluginSettingsWindow::onFrontendEvent(const obs_frontend_event event, void *data) {
@@ -434,8 +511,14 @@ void PluginSettingsWindow::onFrontendEvent(const obs_frontend_event event, void 
 	if (event == OBS_FRONTEND_EVENT_THEME_CHANGED) {
 		window->refreshIcons();
 		window->refreshQuickIrlSources();
+	} else if (event == OBS_FRONTEND_EVENT_SCENE_CHANGED || event == OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED ||
+		   event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP ||
+		   event == OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED ||
+		   event == OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED) {
+		window->refreshCurrentSceneName();
 	} else if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING ||
 		   event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED) {
+		window->refreshCurrentSceneName();
 		window->refreshQuickIrlSources();
 	}
 }
@@ -531,8 +614,13 @@ void PluginSettingsWindow::evaluateSceneSwitcher() {
 		return;
 	}
 
+	const bool visible = isVisible();
+	if (!m_sceneSwitcherEnabled && !visible) {
+		return;
+	}
+
 	if (m_selectedSourceName.isEmpty()) {
-		if (m_currentBitrateLabel) {
+		if (visible && m_currentBitrateLabel) {
 			m_currentBitrateLabel->setText(QStringLiteral("—"));
 		}
 		return;
@@ -540,14 +628,14 @@ void PluginSettingsWindow::evaluateSceneSwitcher() {
 
 	const std::optional<uint64_t> bitrateBps = PluginSource::bitrateForName(m_selectedSourceName.toStdString());
 	if (!bitrateBps.has_value()) {
-		if (m_currentBitrateLabel) {
+		if (visible && m_currentBitrateLabel) {
 			m_currentBitrateLabel->setText(QStringLiteral("Offline"));
 		}
 		return;
 	}
 
 	const int bitrateKbps = static_cast<int>((*bitrateBps + 500ULL) / 1000ULL);
-	if (m_currentBitrateLabel) {
+	if (visible && m_currentBitrateLabel) {
 		m_currentBitrateLabel->setText(QStringLiteral("%1 kbps").arg(bitrateKbps));
 	}
 
@@ -570,13 +658,8 @@ void PluginSettingsWindow::evaluateSceneSwitcher() {
 		return;
 	}
 
-	if (obs_source_t *const currentScene = obs_frontend_get_current_scene()) {
-		const char *const currentName = obs_source_get_name(currentScene);
-		const bool alreadyActive = currentName && QString::fromUtf8(currentName) == targetSceneName;
-		obs_source_release(currentScene);
-		if (alreadyActive) {
-			return;
-		}
+	if (m_currentSceneName == targetSceneName) {
+		return;
 	}
 
 	obs_source_t *const targetScene = obs_get_source_by_name(targetSceneName.toUtf8().constData());
@@ -586,6 +669,7 @@ void PluginSettingsWindow::evaluateSceneSwitcher() {
 
 	if (obs_source_is_scene(targetScene)) {
 		obs_frontend_set_current_scene(targetScene);
+		refreshCurrentSceneName();
 	}
 	obs_source_release(targetScene);
 }
@@ -605,7 +689,7 @@ void PluginSettingsWindow::saveConnectionSettings() {
 	m_savedRelayApiKey = relayApiKey;
 	PluginFrontend::get()->saveSettingsObject();
 
-	if (connectionChanged) {
+	if (connectionChanged && !m_shutdownPrepared) {
 		m_refreshSourcesTimer->start();
 	}
 }

@@ -43,6 +43,8 @@ signals:
 
 protected:
 	bool event(QEvent *event) override;
+	void showEvent(QShowEvent *event) override;
+	void hideEvent(QHideEvent *event) override;
 
 private slots:
 	static void onSettingsClicked();
@@ -54,15 +56,16 @@ private slots:
 private:
 	static void onFrontendEvent(obs_frontend_event event, void *data);
 
-	void syncTrackedSourceNames(const calldata_t *cd);
 	void updateMinimumDockWidth();
+	void updateStatusTimerState();
 	void updateStatusIcons() const;
 	void updateActionIcons() const;
 	void saveSourcesList();
 	void loadSourcesList();
+	void refreshCachedStatusIcons();
 
 	static void restoreSavedDockLayout();
-	static QIcon streamStatusIcon(bool active);
+	NO_DISCARD const QIcon &streamStatusIcon(bool active) const;
 
 	static const std::string PLUGIN_DOCK_ID;
 	static const QString SETTINGS_ICON_PATH;
@@ -87,14 +90,17 @@ private:
 	uint64_t m_sourceModificationSignalKey{0};
 	bool m_obsDockRegistered{false};
 	bool m_detached{false};
+	bool m_sourcesListDirty{false};
 
 	QVBoxLayout *m_layout;
 	QListWidget *m_sourcesListWidget;
 	QToolBar *m_toolbar;
 	QTimer *m_statusRefreshTimer;
+	QTimer *m_sourcesRefreshTimer;
+	QIcon m_activeStatusIcon;
+	QIcon m_inactiveStatusIcon;
 
 	QAction *m_settingsAction{nullptr};
-	QAction *m_sourceSettingsAction{nullptr};
 	QAction *m_moveUpSourceAction{nullptr};
 	QAction *m_moveDownSourceAction{nullptr};
 	QAction *m_webPanelSettingsAction{nullptr};

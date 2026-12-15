@@ -13,6 +13,7 @@
 #include <SourcePartitionSelector.h>
 #include <PartitionSettingsWidget.h>
 #include <cstdint>
+#include <functional>
 
 class PluginSettingsWindow : public QWidget {
 	Q_OBJECT
@@ -39,6 +40,7 @@ signals:
 	void sceneSwitcherEnabledChanged(bool enabled);
 
 protected:
+	void showEvent(QShowEvent *event) override;
 	void hideEvent(QHideEvent *event) override;
 
 private slots:
@@ -60,6 +62,8 @@ private:
 	void scheduleSaveSceneSwitcherSettings();
 	void saveSceneSwitcherSettings();
 	void refreshQuickIrlSources();
+	void updateSceneSwitcherTimerState();
+	void refreshCurrentSceneName();
 	void updateSceneSwitcherToggleButton() const;
 	void refreshIcons() const;
 
@@ -81,12 +85,16 @@ private:
 	QList<PartitionSettingsWidget *> m_partitionSettings;
 	QVBoxLayout *m_mainLayout;
 	QTimer *m_refreshSourcesTimer;
+	QTimer *m_relaySettingsSaveTimer{nullptr};
+	QTimer *m_availabilityTimer{nullptr};
+	std::function<void()> m_refreshAvailability;
 	QTimer *m_sceneSwitcherSaveTimer;
 	QTimer *m_sceneSwitcherTimer;
 	QString m_savedConnectionMethod;
 	QString m_savedRelayUrl;
 	QString m_savedRelayApiKey;
 	QString m_selectedSourceName;
+	QString m_currentSceneName;
 	uint64_t m_sourceEditSignalKey{0};
 	int m_focusedPartitionSettings = -1;
 	bool m_sceneSwitcherEnabled = false;

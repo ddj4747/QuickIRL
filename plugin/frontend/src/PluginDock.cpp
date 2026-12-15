@@ -22,12 +22,14 @@ const QString PluginDock::WEB_PANEL_ICON_PATH = QStringLiteral("sources/globe.sv
 const QString PluginDock::ARROW_UP_ICON_PATH = QStringLiteral("up.svg");
 const QString PluginDock::ARROW_DOWN_ICON_PATH = QStringLiteral("down.svg");
 
-QIcon PluginDock::streamStatusIcon(const bool active) {
-	if (active) {
-		return QIcon(QStringLiteral(":/res/images/streaming-active.svg"));
-	}
-	return QIcon(obs_frontend_is_theme_dark() ? QStringLiteral("theme:Dark/streaming-inactive.svg")
-						  : QStringLiteral(":/res/images/streaming-inactive.svg"));
+void PluginDock::refreshCachedStatusIcons() {
+	m_activeStatusIcon = QIcon(QStringLiteral(":/res/images/streaming-active.svg"));
+	m_inactiveStatusIcon = QIcon(obs_frontend_is_theme_dark() ? QStringLiteral("theme:Dark/streaming-inactive.svg")
+								 : QStringLiteral(":/res/images/streaming-inactive.svg"));
+}
+
+const QIcon &PluginDock::streamStatusIcon(const bool active) const {
+	return active ? m_activeStatusIcon : m_inactiveStatusIcon;
 }
 
 class PluginDock::SourceRowDelegate final : public QStyledItemDelegate {
@@ -107,7 +109,12 @@ PluginDock::PluginDock(QWidget *parent)
 	  m_layout(new QVBoxLayout(this)),
 	  m_sourcesListWidget(new QListWidget(this)),
 	  m_toolbar(new QToolBar(this)),
-	  m_statusRefreshTimer(new QTimer(this)) {
+	  m_statusRefreshTimer(new QTimer(this)),
+	  m_sourcesRefreshTimer(new QTimer(this)) {
+	refreshCachedStatusIcons();
+	m_sourcesRefreshTimer->setSingleShot(true);
+	m_sourcesRefreshTimer->setInterval(50);
+	connect(m_sourcesRefreshTimer, &QTimer::timeout, this, &PluginDock::updateSourcesList);
 
 	m_toolbar->addSeparator();
 
@@ -220,8 +227,19 @@ PluginDock::PluginDock(QWidget *parent)
 	obs_frontend_add_event_callback(onFrontendEvent, static_cast<void *>(this));
 
 	m_sourceModificationSignalKey = obs_helpers::connectSourceEditSignals([this](const calldata_t *cd) {
-		const char *previous = cd ? calldata_string(cd, "prev_name") : nullptr;
-		const char *next = cd ? calldata_string(cd, "new_name") : nullptr;
+		if (!cd) {
+			return;
+		}
+		auto *source = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
+		if (source) {
+			const char *id = obs_source_get_id(source);
+			if (!id || strcmp(id, PluginSource::id()) != 0) {
+				return;
+			}
+		}
+
+		const char *previous = calldata_string(cd, "prev_name");
+		const char *next = calldata_string(cd, "new_name");
 		const QString previousName = previous ? QString::fromUtf8(previous) : QString();
 		const QString nextName = next ? QString::fromUtf8(next) : QString();
 
@@ -237,20 +255,48 @@ PluginDock::PluginDock(QWidget *parent)
 
 					if (index >= 0) {
 						m_sourcesList[index] = nextName;
+						m_sourcesListDirty = true;
 					}
 				}
 
-				updateSourcesList();
+				if (!m_sourcesRefreshTimer->isActive()) {
+					m_sourcesRefreshTimer->start();
+				}
 			},
 			Qt::QueuedConnection);
 	});
 
+	m_statusRefreshTimer->setInterval(STATUS_REFRESH_INTERVAL_MS);
 	connect(m_statusRefreshTimer, &QTimer::timeout, this, [this] { updateStatusIcons(); });
-	m_statusRefreshTimer->start(STATUS_REFRESH_INTERVAL_MS);
+	updateStatusTimerState();
 }
 
 PluginDock::~PluginDock() {
 	detach();
+}
+
+void PluginDock::showEvent(QShowEvent *event) {
+	QWidget::showEvent(event);
+	updateStatusTimerState();
+	updateStatusIcons();
+}
+
+void PluginDock::hideEvent(QHideEvent *event) {
+	QWidget::hideEvent(event);
+	updateStatusTimerState();
+}
+
+void PluginDock::updateStatusTimerState() {
+	if (m_detached || !isVisible() || m_sourcesList.isEmpty()) {
+		if (m_statusRefreshTimer->isActive()) {
+			m_statusRefreshTimer->stop();
+		}
+		return;
+	}
+
+	if (!m_statusRefreshTimer->isActive()) {
+		m_statusRefreshTimer->start();
+	}
 }
 
 void PluginDock::detach() {
@@ -258,6 +304,7 @@ void PluginDock::detach() {
 		return;
 	m_detached = true;
 	m_statusRefreshTimer->stop();
+	m_sourcesRefreshTimer->stop();
 	obs_helpers::disconnectSourceEditSignals(m_sourceModificationSignalKey);
 	m_sourceModificationSignalKey = 0;
 	EventManager::get()->removeFrontendEventListener(this);
@@ -278,26 +325,12 @@ bool PluginDock::event(QEvent *event) {
 	return QWidget::event(event);
 }
 
-void PluginDock::syncTrackedSourceNames(const calldata_t *cd) {
-	if (!cd) {
-		return;
-	}
-
-	const char *prevName = calldata_string(cd, "prev_name");
-	const char *newName = calldata_string(cd, "new_name");
-	if (prevName && newName) {
-		const qsizetype i = m_sourcesList.indexOf(QString::fromUtf8(prevName));
-		if (i >= 0) {
-			m_sourcesList[i] = QString::fromUtf8(newName);
-		}
-	}
-}
-
 void PluginDock::updateSourcesList() {
 	if (m_detached) {
 		return;
 	}
 
+	const QList<QString> previousSources = m_sourcesList;
 	m_sourcesListWidget->clear();
 
 	obs_enum_sources(
@@ -357,7 +390,11 @@ void PluginDock::updateSourcesList() {
 	}
 
 	updateMinimumDockWidth();
-	saveSourcesList();
+	updateStatusTimerState();
+	if (m_sourcesListDirty || m_sourcesList != previousSources) {
+		m_sourcesListDirty = false;
+		saveSourcesList();
+	}
 }
 
 void PluginDock::updateMinimumDockWidth() {
@@ -503,13 +540,18 @@ void PluginDock::onMoveDownSourceClicked() {
 		selectedNames.append(item->text());
 	}
 
+	bool moved = false;
 	for (qsizetype index = m_sourcesList.size() - 1; index > 0; --index) {
 		if (selectedNames.contains(m_sourcesList[index - 1]) && !selectedNames.contains(m_sourcesList[index])) {
 			m_sourcesList.swapItemsAt(index - 1, index);
+			moved = true;
 		}
 	}
 
 	updateSourcesList();
+	if (moved) {
+		saveSourcesList();
+	}
 
 	for (const QString &name : selectedNames) {
 		const qsizetype index = m_sourcesList.indexOf(name);
@@ -523,6 +565,7 @@ void PluginDock::onFrontendEvent(const obs_frontend_event event, void *data) {
 	if (event == OBS_FRONTEND_EVENT_THEME_CHANGED) {
 		PluginDock *dock = static_cast<PluginDock *>(data);
 
+		dock->refreshCachedStatusIcons();
 		dock->updateSourcesList();
 		dock->updateActionIcons();
 	}
@@ -540,13 +583,18 @@ void PluginDock::onMoveUpSourceClicked() {
 		selectedNames.append(item->text());
 	}
 
+	bool moved = false;
 	for (qsizetype index = 1; index < m_sourcesList.size(); ++index) {
 		if (selectedNames.contains(m_sourcesList[index]) && !selectedNames.contains(m_sourcesList[index - 1])) {
 			m_sourcesList.swapItemsAt(index, index - 1);
+			moved = true;
 		}
 	}
 
 	updateSourcesList();
+	if (moved) {
+		saveSourcesList();
+	}
 
 	for (const QString &name : selectedNames) {
 		const qsizetype index = m_sourcesList.indexOf(name);

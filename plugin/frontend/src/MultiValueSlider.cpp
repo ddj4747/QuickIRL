@@ -1,6 +1,5 @@
 #include <MultiValueSlider.h>
 
-#include <QMessageBox>
 #include <QStyle>
 #include <QStylePainter>
 #include <qevent.h>
@@ -143,9 +142,13 @@ void MultiValueSlider::mousePressEvent(QMouseEvent *event) {
 }
 
 void MultiValueSlider::mouseReleaseEvent(QMouseEvent *event) {
+	const bool wasPressed = m_isMousePressed;
 	m_isMousePressed = false;
 	m_activeValueIndex = -1;
 	updateHoveredHandle(event->position());
+	if (wasPressed) {
+		update();
+	}
 	event->accept();
 }
 
@@ -174,6 +177,11 @@ void MultiValueSlider::mouseMoveEvent(QMouseEvent *event) {
 		if (newValue > nextValue) {
 			newValue = nextValue;
 		}
+	}
+
+	if (m_values.at(m_activeValueIndex) == newValue) {
+		event->accept();
+		return;
 	}
 
 	m_values[m_activeValueIndex] = newValue;
