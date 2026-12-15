@@ -36,6 +36,7 @@ private:
 	bool matches(const QString &name) const;
 
 	const std::string m_streamKey;
+	const QString m_streamKeyQ;
 	const StreamProtocol m_protocol;
 	const std::string m_address;
 	QPointer<MediamtxManager> m_mediaManager;

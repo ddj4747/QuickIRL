@@ -31,6 +31,7 @@ public:
 
 signals:
 	void serverStarted();
+	void publisherChanged(bool connected);
 	void serverStopped();
 	void serverError(ServerError error);
 
