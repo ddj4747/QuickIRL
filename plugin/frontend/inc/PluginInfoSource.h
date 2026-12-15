@@ -3,6 +3,8 @@
 #include <obs-module.h>
 #include <plugin-support.h>
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -54,47 +56,50 @@ private:
 		uint32_t offsetY = 0;
 	};
 
-	struct IconMask {
-		uint32_t cx = 0;
-		uint32_t cy = 0;
-		std::vector<uint8_t> pixels;
+	struct CachedIconTexture {
+		gs_texture_t *texture = nullptr;
+		uint32_t maskWidth = 0;
+		uint32_t textureWidth = 0;
+		uint32_t textureHeight = 0;
 	};
 
 	static constexpr uint32_t kIconPadding = 96;
+	static constexpr float kStatsPollIntervalSec = 0.2f;
 
 	void createTextSource();
 	void loadIcon();
 	void freeIcon();
 	void applyAppearance(obs_data_t *settings, const std::string &text);
 	void applyText(const std::string &text);
-	void refreshText();
-	void updateIconTexture(int level) const;
+	void tickStats(float seconds, bool force);
 	void drawBackground(uint32_t width, uint32_t height) const;
 	void drawIcon(uint32_t iconWidth, uint32_t iconHeight) const;
 	void render() const;
 
 	NO_DISCARD uint32_t width() const;
 	NO_DISCARD uint32_t height() const;
-	NO_DISCARD std::string bitrateText() const;
+	NO_DISCARD std::string formatCurrentText(const std::string &trackedName, bool showSourceName,
+						 BitrateFormat format, bool hasStats, uint64_t bitrate) const;
 	NO_DISCARD bool shouldDrawIcon() const;
 	NO_DISCARD IconPlacement iconPlacement(uint32_t textHeight) const;
 
 	obs_source_t *m_source = nullptr;
 	obs_source_t *m_textSource = nullptr;
-	std::array<IconMask, 5> m_iconMasks{};
+	std::array<CachedIconTexture, 5> m_iconTextures{};
 	gs_effect_t *m_iconEffect = nullptr;
-	mutable gs_texture_t *m_iconTexture = nullptr;
-	mutable int m_iconLevel = -1;
-	mutable uint32_t m_iconTextureWidth = 0;
-	mutable uint32_t m_iconTextureHeight = 0;
+	gs_eparam_t *m_paramImage = nullptr;
+	gs_eparam_t *m_paramColor = nullptr;
+	gs_eparam_t *m_paramOutlineColor = nullptr;
+	gs_eparam_t *m_paramPixelSize = nullptr;
+	gs_eparam_t *m_paramOutlineRadius = nullptr;
+
+	mutable std::mutex m_settingsMutex;
 	std::string m_trackedName;
 	std::string m_shownText;
 	BitrateFormat m_format = BitrateFormat::Auto;
-	uint32_t m_color = 0xFFFFFF;
 	uint32_t m_backgroundColor = 0;
 	uint32_t m_iconColor = 0xFFFFFF;
 	uint32_t m_iconOutlineColor = 0;
-	int m_opacity = 100;
 	int m_backgroundOpacity = 0;
 	int m_iconOpacity = 100;
 	int m_iconOutlineSize = 2;
@@ -104,4 +109,11 @@ private:
 	bool m_showSourceName = true;
 	bool m_textChildAdded = false;
 	bool m_iconLoaded = false;
+
+	// Video-thread cached stats updated at ~5 Hz in OnVideoTick (zero locks in width/height/render)
+	float m_tickAccumulator = 0.0f;
+	std::atomic<bool> m_hasCachedStats{false};
+	uint64_t m_cachedBitrate = 0;
+	int m_cachedLevel = 0;
+	bool m_settingsDirty = true;
 };
