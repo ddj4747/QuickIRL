@@ -3,6 +3,7 @@
 #include <plugin-support.h>
 
 #include <QProcess>
+#include <QTimer>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -102,13 +103,39 @@ void attachToKillOnCloseJob(QProcess *process) {
 		CloseHandle(child);
 	});
 #elif defined(Q_OS_LINUX)
-	process->setChildProcessModifier([]() {
+	const pid_t parentPid = getpid();
+	process->setChildProcessModifier([parentPid]() {
 		prctl(PR_SET_PDEATHSIG, SIGKILL);
-		if (getppid() == 1) {
+		if (getppid() != parentPid) {
 			_exit(1);
 		}
 	});
 #else
 	Q_UNUSED(process);
 #endif
+}
+
+namespace {
+constexpr int c_gracefulStopMs = 1500;
+constexpr int c_killWaitMs = 5000;
+} // namespace
+
+void requestProcessStop(QProcess *process) {
+#ifdef _WIN32
+	process->kill();
+#else
+	process->terminate();
+	QTimer::singleShot(c_gracefulStopMs, process, &QProcess::kill);
+#endif
+}
+
+void stopProcessAndWait(QProcess *process) {
+#ifndef _WIN32
+	process->terminate();
+	if (process->waitForFinished(c_gracefulStopMs)) {
+		return;
+	}
+#endif
+	process->kill();
+	process->waitForFinished(c_killWaitMs);
 }

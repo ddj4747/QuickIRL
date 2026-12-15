@@ -6,11 +6,12 @@
 #include <plugin-support.h>
 
 #include <QByteArray>
-#include <filesystem>
-#include <util/bmem.h>
+#include <QStringList>
 #include <QThread>
+#include <format>
+#include <util/bmem.h>
 
-static constexpr int c_stopTimeoutMs = 5000;
+static constexpr qsizetype c_maxStderrBufferBytes = 64 * 1024;
 
 GoIRL_Process::GoIRL_Process(const uint16_t port) : m_port(port) {
 	m_localSrtPort = PortForwarder::reserveUdpPort();
@@ -19,8 +20,7 @@ GoIRL_Process::GoIRL_Process(const uint16_t port) : m_port(port) {
 GoIRL_Process::~GoIRL_Process() {
 	if (m_process != nullptr) {
 		(void)m_process->disconnect(this);
-		m_process->kill();
-		m_process->waitForFinished(c_stopTimeoutMs);
+		stopProcessAndWait(m_process);
 		m_process = nullptr;
 	}
 
@@ -69,6 +69,9 @@ void GoIRL_Process::startServer(const std::string &streamKey) {
 	connect(m_process, &QProcess::errorOccurred, this, &GoIRL_Process::onProcessErrorOccurred);
 	connect(m_process, &QProcess::finished, this, &GoIRL_Process::onProcessFinished);
 	connect(m_process, &QProcess::readyReadStandardOutput, this, [this]() {
+		if (m_process == nullptr) {
+			return;
+		}
 		const QByteArray output = m_process->readAllStandardOutput().trimmed();
 		if (!output.isEmpty())
 			obs_log(LOG_INFO, "go-irl: %s", output.constData());
@@ -78,10 +81,14 @@ void GoIRL_Process::startServer(const std::string &streamKey) {
 	const QString streamIdArgument = QString::fromUtf8(streamKey.data(), static_cast<qsizetype>(streamKey.size()));
 	obs_log(LOG_INFO, "starting go-irl SRTLA on %u, local SRT on %u, stream %s", m_port, m_localSrtPort,
 		streamKey.c_str());
-	m_process->start(pathStr, {QStringLiteral("-mode=server"), QStringLiteral("-cli"), QStringLiteral("-insecure"),
-				   QStringLiteral("-verbose"), QStringLiteral("-srtla-port=") + QString::number(m_port),
-				   QStringLiteral("-srt-port=") + QString::number(m_localSrtPort),
-				   QStringLiteral("-streamId=") + streamIdArgument});
+	QStringList args{QStringLiteral("-mode=server"), QStringLiteral("-cli"), QStringLiteral("-insecure"),
+			 QStringLiteral("-srtla-port=") + QString::number(m_port),
+			 QStringLiteral("-srt-port=") + QString::number(m_localSrtPort),
+			 QStringLiteral("-streamId=") + streamIdArgument};
+#ifndef NDEBUG
+	args.append(QStringLiteral("-verbose"));
+#endif
+	m_process->start(pathStr, args);
 }
 
 uint16_t GoIRL_Process::localSrtPort() const {
@@ -99,15 +106,19 @@ void GoIRL_Process::stopServer() {
 	}
 
 	m_stopRequested = true;
-	m_process->kill();
+	requestProcessStop(m_process);
 }
 
 std::string GoIRL_Process::getStreamUrl(const std::string &publicAddress) {
+	if (publicAddress.find(':') != std::string::npos &&
+	    (publicAddress.empty() || publicAddress.front() != '[')) {
+		return std::format("srtla://[{}]:{}", publicAddress, m_port);
+	}
 	return std::format("srtla://{}:{}", publicAddress, m_port);
 }
 
 bool GoIRL_Process::running() const {
-	return m_process != nullptr && m_process->state() == QProcess::Running;
+	return m_process != nullptr && m_process->state() != QProcess::NotRunning;
 }
 
 void GoIRL_Process::onProcessErrorOccurred(const QProcess::ProcessError error) {
@@ -126,18 +137,31 @@ void GoIRL_Process::readProcessError() {
 	}
 
 	m_stderrBuffer.append(m_process->readAllStandardError());
+	if (m_stderrBuffer.size() > c_maxStderrBufferBytes) {
+		m_stderrBuffer.remove(0, m_stderrBuffer.size() - c_maxStderrBufferBytes);
+	}
+
+	qsizetype offset = 0;
 	qsizetype newline = 0;
-	while ((newline = m_stderrBuffer.indexOf('\n')) >= 0) {
-		const QByteArray line = m_stderrBuffer.left(newline).trimmed();
-		m_stderrBuffer.remove(0, newline + 1);
+	while ((newline = m_stderrBuffer.indexOf('\n', offset)) >= 0) {
+		const QByteArray line = m_stderrBuffer.mid(offset, newline - offset).trimmed();
+		offset = newline + 1;
 		if (line.isEmpty()) {
 			continue;
 		}
 
-		obs_log(LOG_WARNING, "go-irl: %s", line.constData());
+		obs_log(LOG_INFO, "go-irl: %s", line.constData());
 		if (!m_listening && line.contains("Listening on")) {
 			m_listening = true;
 			emit serverStarted();
+		}
+	}
+
+	if (offset > 0) {
+		if (offset >= m_stderrBuffer.size()) {
+			m_stderrBuffer.clear();
+		} else {
+			m_stderrBuffer.remove(0, offset);
 		}
 	}
 }
@@ -171,8 +195,7 @@ void GoIRL_Process::onProcessFinished(const int exitCode, const QProcess::ExitSt
 
 void GoIRL_Process::terminateProcess() {
 	(void)m_process->disconnect(this);
-	m_process->kill();
-	m_process->waitForFinished(c_stopTimeoutMs);
+	stopProcessAndWait(m_process);
 	m_process->deleteLater();
 	m_process = nullptr;
 	m_stopRequested = false;
