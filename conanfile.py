@@ -16,6 +16,11 @@ class ConanApplication(ConanFile):
     def generate(self):
         tc = CMakeToolchain(self)
 
+        if self.settings.os == "Macos":
+            # Let CMakePresets.json control universal CMAKE_OSX_ARCHITECTURES
+            # and CMAKE_OSX_DEPLOYMENT_TARGET instead of forcing a single arch.
+            tc.blocks.remove("apple_system")
+
         obs_location = self.conf.get("user.plugin:obs_location", check_type=str, default=None)
         if obs_location:
             if not os.path.isabs(obs_location):
