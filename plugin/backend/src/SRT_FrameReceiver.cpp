@@ -237,6 +237,10 @@ const std::string &SRT_FrameReceiver::decoderWhitelist() {
 void SRT_FrameReceiver::resetHardwareDecoder() {
 	av_buffer_unref(&m_hwDeviceContext);
 	m_hardwarePixelFormat = AV_PIX_FMT_NONE;
+	m_hwTransferMode = HwTransferMode::Probe;
+	m_hwTransferSwFormat = AV_PIX_FMT_NONE;
+	m_hwTransferWidth = 0;
+	m_hwTransferHeight = 0;
 	m_usingHardwareDecoder = false;
 	m_loggedHardwareFrameTransfer = false;
 }
@@ -246,6 +250,7 @@ void SRT_FrameReceiver::releaseHardwareDeviceCache() {
 		av_buffer_unref(&entry.second);
 	}
 	m_hwDeviceCache.clear();
+	m_failedHwDeviceTypes.clear();
 }
 
 bool SRT_FrameReceiver::configureHardwareDecoder(AVCodecContext *codecContext, const AVCodec *codec) {
@@ -262,6 +267,10 @@ bool SRT_FrameReceiver::configureHardwareDecoder(AVCodecContext *codecContext, c
 			continue;
 		}
 
+		if (m_failedHwDeviceTypes.contains(config->device_type)) {
+			continue;
+		}
+
 		AVBufferRef *deviceContext = nullptr;
 		const std::map<AVHWDeviceType, AVBufferRef *>::iterator cached =
 			m_hwDeviceCache.find(config->device_type);
@@ -272,6 +281,7 @@ bool SRT_FrameReceiver::configureHardwareDecoder(AVCodecContext *codecContext, c
 			const int ret =
 				av_hwdevice_ctx_create(&createdContext, config->device_type, nullptr, nullptr, 0);
 			if (ret < 0) {
+				m_failedHwDeviceTypes.insert(config->device_type);
 				const char *deviceName = av_hwdevice_get_type_name(config->device_type);
 				char errorBuffer[AV_ERROR_MAX_STRING_SIZE] = {};
 				av_strerror(ret, errorBuffer, sizeof(errorBuffer));
@@ -313,8 +323,9 @@ bool SRT_FrameReceiver::configureHardwareDecoder(AVCodecContext *codecContext, c
 	return false;
 }
 
-bool SRT_FrameReceiver::transferHardwareFrame(AVFrame *input, AVFrame *&output) {
+bool SRT_FrameReceiver::transferHardwareFrame(AVFrame *input, AVFrame *&output, bool &unmapAfterUse) {
 	output = input;
+	unmapAfterUse = false;
 	if (!isHardwareFrame(input)) {
 		return true;
 	}
@@ -322,13 +333,6 @@ bool SRT_FrameReceiver::transferHardwareFrame(AVFrame *input, AVFrame *&output) 
 	if (!input->hw_frames_ctx) {
 		obs_log(LOG_WARNING, "SRT_FrameReceiver: received a hardware frame without a transfer context");
 		return false;
-	}
-
-	if (!m_loggedHardwareFrameTransfer) {
-		const char *formatName = av_get_pix_fmt_name(static_cast<AVPixelFormat>(input->format));
-		obs_log(LOG_INFO, "SRT_FrameReceiver: transferring %s frames to CPU for OBS",
-			formatName ? formatName : "hardware");
-		m_loggedHardwareFrameTransfer = true;
 	}
 
 	if (!m_cpuTransferFrame) {
@@ -340,19 +344,106 @@ bool SRT_FrameReceiver::transferHardwareFrame(AVFrame *input, AVFrame *&output) 
 		return false;
 	}
 
-	av_frame_unref(m_cpuTransferFrame.get());
+	auto copyColorMetadata = [](AVFrame *dst, const AVFrame *src) {
+		dst->colorspace = src->colorspace;
+		dst->color_range = src->color_range;
+		dst->color_trc = src->color_trc;
+		dst->color_primaries = src->color_primaries;
+		dst->width = src->width;
+		dst->height = src->height;
+	};
+
+	if (m_hwTransferMode == HwTransferMode::Probe || m_hwTransferMode == HwTransferMode::DirectMap) {
+		av_frame_unref(m_cpuTransferFrame.get());
+		const int mapRet = av_hwframe_map(m_cpuTransferFrame.get(), input,
+						  AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
+		if (mapRet == 0 && !isHardwareFrame(m_cpuTransferFrame.get())) {
+			m_hwTransferMode = HwTransferMode::DirectMap;
+			if (!m_loggedHardwareFrameTransfer) {
+				const char *formatName =
+					av_get_pix_fmt_name(static_cast<AVPixelFormat>(input->format));
+				obs_log(LOG_INFO, "SRT_FrameReceiver: zero-copy mapping %s frames for OBS",
+					formatName ? formatName : "hardware");
+				m_loggedHardwareFrameTransfer = true;
+			}
+			copyColorMetadata(m_cpuTransferFrame.get(), input);
+			output = m_cpuTransferFrame.get();
+			unmapAfterUse = true;
+			return true;
+		}
+
+		av_frame_unref(m_cpuTransferFrame.get());
+		m_hwTransferMode = HwTransferMode::CopyTransfer;
+	}
+
+	if (!m_loggedHardwareFrameTransfer) {
+		const char *formatName = av_get_pix_fmt_name(static_cast<AVPixelFormat>(input->format));
+		obs_log(LOG_INFO, "SRT_FrameReceiver: transferring %s frames to CPU for OBS",
+			formatName ? formatName : "hardware");
+		m_loggedHardwareFrameTransfer = true;
+	}
+
+	// Pick the first OBS-direct software transfer format once per hw_frames_ctx geometry/format,
+	// then reuse m_cpuTransferFrame's pixel buffer across frames (avoiding multi-MB alloc/free at 60fps).
+	const auto *hwFramesCtx = reinterpret_cast<const AVHWFramesContext *>(input->hw_frames_ctx->data);
+	const int targetWidth = hwFramesCtx && hwFramesCtx->width > 0 ? hwFramesCtx->width : input->width;
+	const int targetHeight = hwFramesCtx && hwFramesCtx->height > 0 ? hwFramesCtx->height : input->height;
+
+	if (m_hwTransferSwFormat == AV_PIX_FMT_NONE || m_hwTransferWidth != targetWidth ||
+	    m_hwTransferHeight != targetHeight || m_cpuTransferFrame->format != m_hwTransferSwFormat ||
+	    !m_cpuTransferFrame->buf[0] || !av_frame_is_writable(m_cpuTransferFrame.get())) {
+		AVPixelFormat chosenFormat = AV_PIX_FMT_NONE;
+		AVPixelFormat *formats = nullptr;
+		if (av_hwframe_transfer_get_formats(input->hw_frames_ctx, AV_HWFRAME_TRANSFER_DIRECTION_FROM, &formats,
+						    0) == 0 &&
+		    formats != nullptr) {
+			for (const AVPixelFormat *fmt = formats; *fmt != AV_PIX_FMT_NONE; ++fmt) {
+				if (ffmpegToObsFormat(*fmt) != VIDEO_FORMAT_NONE) {
+					chosenFormat = *fmt;
+					break;
+				}
+			}
+			if (chosenFormat == AV_PIX_FMT_NONE) {
+				chosenFormat = formats[0];
+			}
+			av_free(formats);
+		} else if (hwFramesCtx && hwFramesCtx->sw_format != AV_PIX_FMT_NONE) {
+			chosenFormat = hwFramesCtx->sw_format;
+		}
+
+		av_frame_unref(m_cpuTransferFrame.get());
+		m_hwTransferSwFormat = chosenFormat;
+		m_hwTransferWidth = 0;
+		m_hwTransferHeight = 0;
+		if (chosenFormat != AV_PIX_FMT_NONE) {
+			m_cpuTransferFrame->format = chosenFormat;
+			m_cpuTransferFrame->width = targetWidth;
+			m_cpuTransferFrame->height = targetHeight;
+			if (av_frame_get_buffer(m_cpuTransferFrame.get(), 32) < 0) {
+				av_frame_unref(m_cpuTransferFrame.get());
+				m_hwTransferSwFormat = AV_PIX_FMT_NONE;
+			} else {
+				m_hwTransferWidth = targetWidth;
+				m_hwTransferHeight = targetHeight;
+			}
+		}
+	} else {
+		// Restore the allocated surface dimensions before transfer (copyColorMetadata sets visible dims).
+		m_cpuTransferFrame->width = targetWidth;
+		m_cpuTransferFrame->height = targetHeight;
+	}
+
 	const int ret = av_hwframe_transfer_data(m_cpuTransferFrame.get(), input, 0);
 	if (ret < 0) {
 		logFfmpegError(LOG_WARNING, "hardware frame transfer to CPU failed", ret);
-		return false;
-	}
-
-	if (const int propsRet = av_frame_copy_props(m_cpuTransferFrame.get(), input); propsRet < 0) {
-		logFfmpegError(LOG_WARNING, "copying transferred frame properties failed", propsRet);
 		av_frame_unref(m_cpuTransferFrame.get());
+		m_hwTransferSwFormat = AV_PIX_FMT_NONE;
+		m_hwTransferWidth = 0;
+		m_hwTransferHeight = 0;
 		return false;
 	}
 
+	copyColorMetadata(m_cpuTransferFrame.get(), input);
 	output = m_cpuTransferFrame.get();
 	return true;
 }
@@ -1243,10 +1334,21 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 	}
 
 	AVFrame *cpuFrame = nullptr;
-	if (!transferHardwareFrame(frame, cpuFrame)) {
+	bool unmapAfterUse = false;
+	if (!transferHardwareFrame(frame, cpuFrame, unmapAfterUse)) {
 		m_forceSoftwareVideoDecoder = true;
 		return;
 	}
+
+	struct MappedFrameGuard {
+		AVFrame *mappedFrame = nullptr;
+		~MappedFrameGuard() {
+			if (mappedFrame) {
+				av_frame_unref(mappedFrame);
+			}
+		}
+	} unmapGuard{unmapAfterUse ? cpuFrame : nullptr};
+
 	frame = cpuFrame;
 
 	obs_source_frame obsFrame = {};
@@ -1273,7 +1375,7 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 				 m_scaledBuffer.height != frame->height || m_scaledBuffer.srcFormat != srcFormat;
 	if (scalerStale) {
 		m_swsContext.reset(sws_getContext(frame->width, frame->height, srcFormat, frame->width, frame->height,
-						  AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr));
+						  AV_PIX_FMT_YUV420P, SWS_POINT, nullptr, nullptr, nullptr));
 		if (!m_swsContext) {
 			obs_log(LOG_WARNING, "SRT_FrameReceiver: sws_getContext failed");
 			m_scaledBuffer.reset();
@@ -1282,7 +1384,7 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 
 		m_scaledBuffer.reset();
 		if (av_image_alloc(m_scaledBuffer.data, m_scaledBuffer.lineSize, frame->width, frame->height,
-				   AV_PIX_FMT_YUV420P, 1) < 0) {
+				   AV_PIX_FMT_YUV420P, 32) < 0) {
 			obs_log(LOG_WARNING, "SRT_FrameReceiver: av_image_alloc failed");
 			m_swsContext.reset();
 			return;

@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <obs-module.h>
@@ -142,6 +143,8 @@ private:
 		}
 	};
 
+	enum class HwTransferMode : uint8_t { Probe, DirectMap, CopyTransfer };
+
 	void startReceiver();
 	void stopReceiver();
 	void closeStream();
@@ -153,7 +156,7 @@ private:
 	bool openAudioDecoder(const AVCodecParameters *parameters);
 	bool configureHardwareDecoder(AVCodecContext *codecContext, const AVCodec *codec);
 	static AVPixelFormat selectHardwareFormat(AVCodecContext *codecContext, const AVPixelFormat *formats);
-	bool transferHardwareFrame(AVFrame *input, AVFrame *&output);
+	bool transferHardwareFrame(AVFrame *input, AVFrame *&output, bool &unmapAfterUse);
 	void drainVideoFrames(AVFrame *frame, bool &videoDecodedSinceOpen, int packetSize,
 			      bool &reconnectWithSoftwareDecoder, int &receiveErrors);
 	void drainAudioFrames(AVFrame *frame);
@@ -210,7 +213,12 @@ private:
 	AVFramePtr m_cpuTransferFrame;
 	AVBufferRef *m_hwDeviceContext = nullptr;
 	std::map<AVHWDeviceType, AVBufferRef *> m_hwDeviceCache;
+	std::set<AVHWDeviceType> m_failedHwDeviceTypes;
 	AVPixelFormat m_hardwarePixelFormat = AV_PIX_FMT_NONE;
+	HwTransferMode m_hwTransferMode{HwTransferMode::Probe};
+	AVPixelFormat m_hwTransferSwFormat = AV_PIX_FMT_NONE;
+	int m_hwTransferWidth = 0;
+	int m_hwTransferHeight = 0;
 	bool m_usingHardwareDecoder = false;
 	bool m_loggedHardwareFrameTransfer = false;
 	bool m_forceSoftwareVideoDecoder = false;
