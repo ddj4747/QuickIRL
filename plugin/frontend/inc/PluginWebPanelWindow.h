@@ -52,5 +52,6 @@ private:
 	QLabel *m_qrLabel;
 	QPixmap m_qrCode;
 	QString m_accessKey;
+	QString m_lastQrUrl;
 	bool m_updatingImagePreview{false};
 };

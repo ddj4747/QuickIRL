@@ -42,10 +42,15 @@ AppQrRow::AppQrRow(QWidget *parent) : QWidget(parent) {
 }
 
 void AppQrRow::setLinks(const QString &larixLink, const QString &moblinLink, const QString &irlProLink) {
-	m_links[0] = larixLink;
-	m_links[1] = moblinLink;
-	m_links[2] = irlProLink;
+	const QString incoming[c_count] = {larixLink, moblinLink, irlProLink};
 	for (int index = 0; index < c_count; ++index) {
+		if (m_links[index] == incoming[index]) {
+			continue;
+		}
+		m_links[index] = incoming[index];
+		m_qrPixmaps[index] = m_links[index].isEmpty()
+					     ? QPixmap()
+					     : obs_helpers::getQrFromURL(m_links[index], qrcodegen::QrCode::Ecc::LOW);
 		updatePixmap(index);
 	}
 }
@@ -99,7 +104,7 @@ void AppQrRow::updatePixmap(const int index) {
 		return;
 	}
 
-	const QPixmap qr = obs_helpers::getQrFromURL(link, qrcodegen::QrCode::Ecc::LOW);
+	const QPixmap &qr = m_qrPixmaps[index];
 	if (qr.isNull()) {
 		preview->setPixmap(QPixmap());
 		preview->setText(QStringLiteral("Could not create QR code"));

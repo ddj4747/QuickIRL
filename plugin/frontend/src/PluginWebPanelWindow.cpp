@@ -105,7 +105,6 @@ void PluginWebPanelWindow::loadSettings() {
 
 	applyAccessKey();
 	applyEnabled();
-	refreshQrCode();
 
 	if (generated) {
 		saveSettings();
@@ -136,7 +135,14 @@ void PluginWebPanelWindow::applyNewUrl() const {
 
 void PluginWebPanelWindow::refreshQrCode() {
 	applyNewUrl();
-	m_qrCode = obs_helpers::getQrFromURL(m_accessKeyEdit->text(), qrcodegen::QrCode::Ecc::HIGH);
+	const QString url = m_accessKeyEdit->text();
+	if (url == m_lastQrUrl && !m_qrCode.isNull()) {
+		updateImagePreview();
+		return;
+	}
+
+	m_lastQrUrl = url;
+	m_qrCode = obs_helpers::getQrFromURL(url, qrcodegen::QrCode::Ecc::HIGH);
 	updateImagePreview();
 }
 

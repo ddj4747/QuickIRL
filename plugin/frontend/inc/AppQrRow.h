@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QPixmap>
 #include <QString>
 #include <QWidget>
 
@@ -31,5 +32,6 @@ private:
 
 	QLabel *m_previews[c_count]{};
 	QString m_links[c_count];
+	QPixmap m_qrPixmaps[c_count];
 	int m_side = -1;
 };

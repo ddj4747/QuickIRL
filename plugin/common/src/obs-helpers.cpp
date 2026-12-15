@@ -5,9 +5,11 @@
 
 #include <QIcon>
 #include <QImage>
-#include <QListWidgetItem>
+#include <QWidget>
+#include <cstring>
 #include <mutex>
 #include <ranges>
+#include <stdexcept>
 
 #include <plugin-support.h>
 #include <QUrl>
@@ -36,24 +38,30 @@ QString makeLarixLink(const QString &name, const QString &url, const QString &st
 
 QPixmap getQrFromURL(const QString &url, qrcodegen::QrCode::Ecc errCorrection) {
 	const QByteArray utf8 = url.toUtf8();
-	const qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText(utf8.constData(), errCorrection);
+	try {
+		const qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText(utf8.constData(), errCorrection);
 
-	const int qrSize = qr.getSize();
-	constexpr int border = 4;
-	const int totalSize = qrSize + (border * 2);
+		const int qrSize = qr.getSize();
+		constexpr int border = 4;
+		const int totalSize = qrSize + (border * 2);
 
-	QImage img(totalSize, totalSize, QImage::Format_RGB32);
-	img.fill(Qt::white);
+		QImage img(totalSize, totalSize, QImage::Format_Grayscale8);
+		img.fill(255);
 
-	for (int y = 0; y < qrSize; y++) {
-		for (int x = 0; x < qrSize; x++) {
-			if (qr.getModule(x, y)) {
-				img.setPixel(x + border, y + border, qRgb(0, 0, 0));
+		for (int y = 0; y < qrSize; y++) {
+			uint8_t *row = img.scanLine(y + border) + border;
+			for (int x = 0; x < qrSize; x++) {
+				if (qr.getModule(x, y)) {
+					row[x] = 0;
+				}
 			}
 		}
-	}
 
-	return QPixmap::fromImage(img);
+		return QPixmap::fromImage(img);
+	} catch (const std::exception &e) {
+		obs_log(LOG_WARNING, "Failed to encode QR code: %s", e.what());
+		return {};
+	}
 }
 
 QIcon getIconFromSource(const obs_source *source) {
