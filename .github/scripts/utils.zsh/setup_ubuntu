@@ -58,6 +58,8 @@ if (( ! (${skips[(Ie)all]} + ${skips[(Ie)deps]}) )) {
       log_error "Could not download obs-studio from ppa:obsproject/obs-studio"
       return 2
     }
+    # Drop the PPA again so apt installs the file just downloaded instead of fetching it a second time.
+    sudo add-apt-repository --remove --yes ppa:obsproject/obs-studio
   } else {
     log_info "Using cached ${obs_debs[1]:t}"
     sudo apt-get update -o Acquire::Retries=5
