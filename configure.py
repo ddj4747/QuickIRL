@@ -270,13 +270,12 @@ def run_conan_install(build_type: str, arch: str | None = None, output_folder: s
         "-c", f'user.plugin:obs_location="{obs_dir}"',
         # Quoted: the command runs through a shell, where a bare & would background or split it.
         "-o", '"&:with_relay=%s"' % ("True" if build_relay else "False"),
+        # Single-config layout on every platform: CMakePresets.json expects build/Release/generators.
+        "-c", "tools.cmake.cmaketoolchain:generator=Ninja",
         common_build_missing,
         f"-s compiler.cppstd={cppstd}",
         f"-s build_type={build_type}"
     ]
-
-    if current_platform.startswith("linux"):
-        cmd_parts.extend(("-c", "tools.cmake.cmaketoolchain:generator=Ninja"))
 
     if arch:
         cmd_parts.append(f"-s arch={arch}")
