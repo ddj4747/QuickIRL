@@ -31,9 +31,9 @@ runs:
       uses: actions/cache@v6
       with:
         path: ~/.conan2/p
-        key: conan-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ hashFiles('conandata.yml', 'conanfile.py') }}
+        key: conan-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ hashFiles('conandata.yml', 'conanfile.py', 'configure.py') }}
         restore-keys: |
-          conan-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-
+          conan-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-
 
     - name: Run macOS Configure Script
       if: runner.os == 'macOS'
