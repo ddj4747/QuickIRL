@@ -27,7 +27,8 @@ class ConanApplication(ConanFile):
                 obs_location = os.path.normpath(os.path.join(self.source_folder, obs_location))
             tc.cache_variables["USER_PLUGIN_OBS_LOCATION"] = obs_location
 
-        tc.cache_variables["BUILD_RELAY"] = bool(self.options.with_relay)
+        # In the toolchain file, not only in Conan's presets: CI configures with its own presets.
+        tc.variables["BUILD_RELAY"] = bool(self.options.with_relay)
 
         tc.generate()
 
