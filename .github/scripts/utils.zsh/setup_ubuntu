@@ -1,4 +1,4 @@
-autoload -Uz log_error log_status log_info mkcd
+autoload -Uz log_error log_status log_info log_warning mkcd
 
 if (( ! ${+project_root} )) {
   log_error "'project_root' not set. Please set before running ${0}."
@@ -35,14 +35,39 @@ if (( ! (${skips[(Ie)all]} + ${skips[(Ie)deps]}) )) {
     sudo apt-get install ${apt_args} gcc-${${target##*-}//_/-}-linux-gnu g++-${${target##*-}//_/-}-linux-gnu
   }
 
-  sudo add-apt-repository --yes ppa:obsproject/obs-studio
-  sudo apt update
+  # The obs-studio package only exists on Launchpad (ppa:obsproject/obs-studio), which is often slow or down.
+  # CI keeps the downloaded .deb in .deps/obs-ppa (cached by the workflow) and installs it from there, so
+  # Launchpad is only contacted when that cache is empty.
+  local obs_deb_dir="${project_root}/.deps/obs-ppa"
+  local -a obs_debs=(${obs_deb_dir}/obs-studio_*.deb(N))
 
-  sudo apt-get install ${apt_args} \
+  if (( ! #obs_debs )) {
+    local attempt
+    for attempt ({1..5}) {
+      if sudo add-apt-repository --yes ppa:obsproject/obs-studio && \
+        sudo apt-get update -o Acquire::Retries=5 && \
+        mkdir -p ${obs_deb_dir} && \
+        (cd ${obs_deb_dir} && apt-get download -o Acquire::Retries=5 obs-studio); then
+        break
+      fi
+      log_warning "Launchpad unavailable (attempt ${attempt}/5), retrying in $(( attempt * 15 ))s..."
+      sleep $(( attempt * 15 ))
+    }
+    obs_debs=(${obs_deb_dir}/obs-studio_*.deb(N))
+    if (( ! #obs_debs )) {
+      log_error "Could not download obs-studio from ppa:obsproject/obs-studio"
+      return 2
+    }
+  } else {
+    log_info "Using cached ${obs_debs[1]:t}"
+    sudo apt-get update -o Acquire::Retries=5
+  }
+
+  sudo apt-get install ${apt_args} -o Acquire::Retries=5 \
     build-essential \
     libgles2-mesa-dev \
     libsimde-dev \
-    obs-studio
+    ${obs_debs[1]}
 
   local -a _qt_packages=()
 

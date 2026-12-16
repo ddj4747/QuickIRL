@@ -213,11 +213,25 @@ jobs:
             ${{ runner.os }}-${{ matrix.os }}-ccache-x86_64-${{ needs.check-event.outputs.config }}-
             ${{ runner.os }}-${{ matrix.os }}-ccache-x86_64-
 
+      # obs-studio comes from Launchpad (ppa:obsproject/obs-studio), which is unreliable. Keep the .deb so
+      # later runs never contact it. Bump the version suffix to pick up a newer OBS release.
+      - uses: actions/cache/restore@v6
+        id: obs-ppa-cache
+        with:
+          path: ${{ github.workspace }}/.deps/obs-ppa
+          key: obs-ppa-${{ matrix.os }}-v1
+
       - name: Build Plugin
         uses: ./.github/actions/build-plugin
         with:
           target: x86_64
           config: ${{ needs.check-event.outputs.config }}
+
+      - uses: actions/cache/save@v6
+        if: always() && steps.obs-ppa-cache.outputs.cache-hit != 'true' && hashFiles('.deps/obs-ppa/*.deb') != ''
+        with:
+          path: ${{ github.workspace }}/.deps/obs-ppa
+          key: obs-ppa-${{ matrix.os }}-v1
 
       - name: Package Plugin
         uses: ./.github/actions/package-plugin
