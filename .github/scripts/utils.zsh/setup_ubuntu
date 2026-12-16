@@ -40,18 +40,9 @@ if (( ! (${skips[(Ie)all]} + ${skips[(Ie)deps]}) )) {
 
   sudo apt-get install ${apt_args} \
     build-essential \
-    cmake \
-    ninja-build \
-    pkg-config \
     libgles2-mesa-dev \
     libsimde-dev \
-    libavcodec-dev \
-    libavformat-dev \
-    libavutil-dev \
-    libswscale-dev \
-    libswresample-dev \
-    obs-studio \
-    libobs-dev
+    obs-studio
 
   local -a _qt_packages=()
 
