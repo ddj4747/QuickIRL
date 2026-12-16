@@ -135,6 +135,7 @@ private:
 	std::string m_streamId;
 	std::string m_streamUrl;
 	int m_srtLatencyMs{c_defaultSrtLatencyMs};
+	bool m_forceSoftwareVideoDecoder{false};
 	QString m_connectionError;
 	mutable std::mutex m_connectionErrorMutex;
 	StreamProtocol m_protocol{};

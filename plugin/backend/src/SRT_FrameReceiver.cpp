@@ -139,20 +139,21 @@ bool SRT_FrameReceiver::audioCodecAllowed(const AVCodecID codecId) {
 }
 
 const AVCodec *SRT_FrameReceiver::findSoftwareDecoder(const AVCodecID codecId) {
+	constexpr int hardwareCaps = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID;
 	const AVCodec *defaultDecoder = avcodec_find_decoder(codecId);
-	if (defaultDecoder != nullptr && (defaultDecoder->capabilities & AV_CODEC_CAP_HARDWARE) == 0) {
+	if (defaultDecoder != nullptr && (defaultDecoder->capabilities & hardwareCaps) == 0) {
 		return defaultDecoder;
 	}
 
 	void *iterator = nullptr;
 	while (const AVCodec *codec = av_codec_iterate(&iterator)) {
 		if (av_codec_is_decoder(codec) && codec->id == codecId &&
-		    (codec->capabilities & AV_CODEC_CAP_HARDWARE) == 0) {
+		    (codec->capabilities & hardwareCaps) == 0) {
 			return codec;
 		}
 	}
 
-	return defaultDecoder;
+	return nullptr;
 }
 
 void SRT_FrameReceiver::setObsColorMetadata(obs_source_frame &obsFrame, const AVFrame *frame) {
@@ -313,6 +314,12 @@ bool SRT_FrameReceiver::configureHardwareDecoder(AVCodecContext *codecContext, c
 
 		if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) == 0 ||
 		    config->device_type == AV_HWDEVICE_TYPE_NONE) {
+			continue;
+		}
+
+		// Avoid the DXVA2 path implicated in Windows HEVC stalls. A blocked GPU call
+		// cannot be interrupted by the network callback.
+		if (codec->id == AV_CODEC_ID_HEVC && config->device_type == AV_HWDEVICE_TYPE_DXVA2) {
 			continue;
 		}
 
@@ -515,11 +522,11 @@ SRT_FrameReceiver::SRT_FrameReceiver(const uint16_t port, std::string streamID,
 
 SRT_FrameReceiver::~SRT_FrameReceiver() {
 	disconnectReceiver();
-	releaseHardwareDeviceCache();
 }
 
 void SRT_FrameReceiver::connectReceiver(std::function<void(const obs_source_frame &)> &&frameCallback,
-					std::function<void(const obs_source_audio &)> &&audioCallback) {
+					std::function<void(const obs_source_audio &)> &&audioCallback,
+					const bool forceSoftwareVideoDecoder) {
 	std::lock_guard<std::mutex> lock(m_mutex);
 
 	if (m_active.load() || m_frameReceiverThread.joinable()) {
@@ -530,8 +537,17 @@ void SRT_FrameReceiver::connectReceiver(std::function<void(const obs_source_fram
 	m_frameCallback = std::move(frameCallback);
 	m_audioCallback = std::move(audioCallback);
 
+	m_forceSoftwareVideoDecoder = forceSoftwareVideoDecoder;
+	m_workerStage.store("starting", std::memory_order_relaxed);
+	m_interruptStop.store(false);
 	m_active.store(true);
-	startReceiver();
+	m_frameReceiverThread = std::jthread([this](const std::stop_token &token) {
+		receiveThread(token);
+		// Release decoder surfaces and the last device reference on their owning thread.
+		closeStream();
+		m_workerStage.store("releasing hardware devices", std::memory_order_relaxed);
+		releaseHardwareDeviceCache();
+	});
 }
 
 void SRT_FrameReceiver::disconnectReceiver() {
@@ -573,18 +589,17 @@ uint32_t SRT_FrameReceiver::getBitrate() {
 	}
 
 	const uint32_t bitrate = static_cast<uint32_t>((byteCount * 8 * 1000000000ULL) / elapsedNs);
-	m_lastBitrate.store(bitrate);
+	// This runs on the stats reader, so it can still report a stuck receiver thread.
+	const uint32_t previous = m_lastBitrate.exchange(bitrate);
+	if (previous != 0 && bitrate == 0 && m_videoDecoded.load() && !m_interruptStop.load()) {
+		obs_log(LOG_WARNING, "SRT_FrameReceiver: bitrate dropped to zero on port %u while %s",
+			m_port, m_workerStage.load(std::memory_order_relaxed));
+	}
 	return bitrate;
 }
 
 int SRT_FrameReceiver::videoCodec() const {
 	return m_videoCodecId.load(std::memory_order_relaxed);
-}
-
-void SRT_FrameReceiver::startReceiver() {
-	m_forceSoftwareVideoDecoder = false;
-	m_interruptStop.store(false);
-	m_frameReceiverThread = std::jthread([this](const std::stop_token &token) { receiveThread(token); });
 }
 
 void SRT_FrameReceiver::stopReceiver() {
@@ -593,13 +608,15 @@ void SRT_FrameReceiver::stopReceiver() {
 	m_retryCv.notify_all();
 
 	if (m_frameReceiverThread.joinable()) {
+		obs_log(LOG_INFO, "SRT_FrameReceiver: stopping on port %u while %s", m_port,
+			m_workerStage.load(std::memory_order_relaxed));
 		m_frameReceiverThread.join();
+		obs_log(LOG_INFO, "SRT_FrameReceiver: stopped");
 	}
-
-	closeStream();
 }
 
 void SRT_FrameReceiver::closeStream() {
+	m_workerStage.store("closing stream", std::memory_order_relaxed);
 	m_cpuTransferFrame.reset();
 	m_avCodecContext.reset();
 	resetHardwareDecoder();
@@ -665,6 +682,7 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 	while (!token.stop_requested()) {
 		if (!m_avFormatContext) {
 			closeStream();
+			m_workerStage.store("opening stream", std::memory_order_relaxed);
 			const std::chrono::steady_clock::time_point attemptStart = std::chrono::steady_clock::now();
 			if (!openStream()) {
 				if (std::chrono::steady_clock::now() - attemptStart >= c_reconnectRetryMax) {
@@ -677,12 +695,12 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 			videoDecodedSinceOpen = false;
 		}
 
+		m_workerStage.store("reading packet", std::memory_order_relaxed);
 		const int ret = av_read_frame(m_avFormatContext.get(), packet.get());
+		if (token.stop_requested()) {
+			break;
+		}
 		if (ret < 0) {
-			if (token.stop_requested()) {
-				break;
-			}
-
 			obs_log(LOG_WARNING, "SRT_FrameReceiver: read error, reconnecting");
 			flushVideoDecoder(frame.get(), token);
 			flushAudioDecoder(frame.get(), token);
@@ -728,12 +746,14 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 			bool reconnectWithSoftwareDecoder = false;
 			int receiveErrors = 0;
 			int lastReceiveError = 0;
+			m_workerStage.store("sending video packet", std::memory_order_relaxed);
 			int sendRet = avcodec_send_packet(m_avCodecContext.get(), packet.get());
 			if (sendRet == AVERROR(EAGAIN)) {
 				// Decoder output buffer is full: drain frames first, then retry sending this packet.
 				drainVideoFrames(frame.get(), videoDecodedSinceOpen, packet->size,
 						 reconnectWithSoftwareDecoder, receiveErrors, lastReceiveError);
-				if (!reconnectWithSoftwareDecoder) {
+				if (!reconnectWithSoftwareDecoder && !token.stop_requested()) {
+					m_workerStage.store("retrying video packet", std::memory_order_relaxed);
 					sendRet = avcodec_send_packet(m_avCodecContext.get(), packet.get());
 				}
 			}
@@ -745,7 +765,12 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 						 reconnectWithSoftwareDecoder, receiveErrors, lastReceiveError);
 			}
 
+			if (token.stop_requested()) {
+				break;
+			}
+
 			if (!reconnectWithSoftwareDecoder && (sendRet < 0 || receiveErrors > 0)) {
+				m_workerStage.store("recovering video decoder", std::memory_order_relaxed);
 				if (sendRet < 0) {
 					logRateLimitedDecodeError("sending video packet to decoder failed", sendRet,
 								  m_lastVideoErrorLogNs);
@@ -760,7 +785,8 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 				}
 			}
 
-			if (reconnectWithSoftwareDecoder) {
+			if (reconnectWithSoftwareDecoder && !token.stop_requested()) {
+				m_workerStage.store("switching to software decoding", std::memory_order_relaxed);
 				obs_log(LOG_WARNING,
 					"SRT_FrameReceiver: hardware decoding failed; switching to software decoding");
 				m_avCodecContext.reset();
@@ -783,9 +809,14 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 				continue;
 			}
 
+			m_workerStage.store("decoding audio", std::memory_order_relaxed);
 			int sendRet = avcodec_send_packet(m_avAudioCodecContext.get(), packet.get());
 			if (sendRet == AVERROR(EAGAIN)) {
 				drainAudioFrames(frame.get());
+				if (token.stop_requested()) {
+					break;
+				}
+				m_workerStage.store("retrying audio packet", std::memory_order_relaxed);
 				sendRet = avcodec_send_packet(m_avAudioCodecContext.get(), packet.get());
 			}
 
@@ -815,7 +846,8 @@ void SRT_FrameReceiver::logRateLimitedDecodeError(const char *action, const int 
 void SRT_FrameReceiver::drainVideoFrames(AVFrame *frame, bool &videoDecodedSinceOpen, const int packetSize,
 					 bool &reconnectWithSoftwareDecoder, int &receiveErrors,
 					 int &lastReceiveError) {
-	for (;;) {
+	while (!m_interruptStop.load()) {
+		m_workerStage.store("receiving video frame", std::memory_order_relaxed);
 		const int receiveRet = avcodec_receive_frame(m_avCodecContext.get(), frame);
 		if (receiveRet == AVERROR(EAGAIN) || receiveRet == AVERROR_EOF) {
 			break;
@@ -842,10 +874,12 @@ void SRT_FrameReceiver::drainVideoFrames(AVFrame *frame, bool &videoDecodedSince
 			m_videoDecoded.store(true);
 		}
 
+		const bool wasSoftwareForced = m_forceSoftwareVideoDecoder;
 		submitFrame(frame);
 		av_frame_unref(frame);
 
-		if (m_forceSoftwareVideoDecoder) {
+		// The preference persists across packets. Reopen only on the transition to software.
+		if (!wasSoftwareForced && m_forceSoftwareVideoDecoder) {
 			reconnectWithSoftwareDecoder = true;
 			break;
 		}
@@ -853,7 +887,8 @@ void SRT_FrameReceiver::drainVideoFrames(AVFrame *frame, bool &videoDecodedSince
 }
 
 void SRT_FrameReceiver::drainAudioFrames(AVFrame *frame) {
-	for (;;) {
+	while (!m_interruptStop.load()) {
+		m_workerStage.store("receiving audio frame", std::memory_order_relaxed);
 		const int receiveRet = avcodec_receive_frame(m_avAudioCodecContext.get(), frame);
 		if (receiveRet == AVERROR(EAGAIN) || receiveRet == AVERROR_EOF) {
 			break;
@@ -1382,6 +1417,7 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 		return;
 	}
 
+	m_workerStage.store("transferring video frame", std::memory_order_relaxed);
 	AVFrame *cpuFrame = nullptr;
 	bool unmapAfterUse = false;
 	if (!transferHardwareFrame(frame, cpuFrame, unmapAfterUse)) {
@@ -1424,6 +1460,7 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 
 		obsFrame.format = directFmt;
 		setObsColorMetadata(obsFrame, frame);
+		m_workerStage.store("outputting video to OBS", std::memory_order_relaxed);
 		m_frameCallback(obsFrame);
 		return;
 	}
@@ -1469,6 +1506,7 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 
 	obsFrame.format = VIDEO_FORMAT_I420;
 	setObsColorMetadata(obsFrame, frame);
+	m_workerStage.store("outputting video to OBS", std::memory_order_relaxed);
 	m_frameCallback(obsFrame);
 }
 
@@ -1500,6 +1538,7 @@ void SRT_FrameReceiver::submitAudio(AVFrame *frame) {
 		obsAudio.format = directFmt;
 		for (int i = 0; i < MAX_AV_PLANES; i++)
 			obsAudio.data[i] = frame->data[i];
+		m_workerStage.store("outputting audio to OBS", std::memory_order_relaxed);
 		m_audioCallback(obsAudio);
 		return;
 	}
@@ -1559,5 +1598,6 @@ void SRT_FrameReceiver::submitAudio(AVFrame *frame) {
 		obsAudio.data[i] = m_convertedAudio.data[i];
 	}
 
+	m_workerStage.store("outputting audio to OBS", std::memory_order_relaxed);
 	m_audioCallback(obsAudio);
 }

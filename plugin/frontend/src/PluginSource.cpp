@@ -346,6 +346,7 @@ bool PluginSource::readSettings(obs_data_t *settings, PluginSource *source) {
 
 	source->m_protocol = protocolOpt.value();
 	source->m_streamId = streamId;
+	source->m_forceSoftwareVideoDecoder = obs_data_get_bool(settings, "ForceSoftwareVideoDecoder");
 	const int64_t configuredLatency = obs_data_get_int(settings, "SrtLatency");
 	source->m_srtLatencyMs = configuredLatency > 0 ? std::clamp(static_cast<int>(configuredLatency),
 								    c_minSrtLatencyMs, c_maxSrtLatencyMs)
@@ -835,7 +836,8 @@ void PluginSource::startFrameReceiver() {
 			}
 			obs_source_output_video(m_source, &frame);
 		},
-		[this](const obs_source_audio &audio) { obs_source_output_audio(m_source, &audio); });
+		[this](const obs_source_audio &audio) { obs_source_output_audio(m_source, &audio); },
+		m_forceSoftwareVideoDecoder);
 }
 
 void PluginSource::stopFrameReceiver() {
@@ -980,6 +982,7 @@ obs_properties_t *PluginSource::OnGetProperties(void *data) {
 
 	obs_properties_t *advanced = obs_properties_create();
 	obs_properties_add_int(advanced, "SrtLatency", "SRT Latency (ms)", c_minSrtLatencyMs, c_maxSrtLatencyMs, 50);
+	obs_properties_add_bool(advanced, "ForceSoftwareVideoDecoder", "Force software video decoding");
 
 	obs_properties_t *videoCodecs = obs_properties_create();
 	for (const AVCodecID codecId : c_videoCodecs) {
@@ -1025,6 +1028,7 @@ void PluginSource::OnGetDefaults(obs_data_t *settings) {
 	obs_data_set_default_string(settings, "StreamId", generateStreamId().c_str());
 	obs_data_set_default_string(settings, "StreamUrl", "");
 	obs_data_set_default_int(settings, "SrtLatency", c_defaultSrtLatencyMs);
+	obs_data_set_default_bool(settings, "ForceSoftwareVideoDecoder", false);
 }
 
 void PluginSource::OnUpdate(void *data, obs_data_t *settings) {
@@ -1039,6 +1043,7 @@ void PluginSource::OnUpdate(void *data, obs_data_t *settings) {
 		const std::string previousStreamId = source->m_streamId;
 		const std::string previousUrl = source->m_streamUrl;
 		const int previousSrtLatencyMs = source->m_srtLatencyMs;
+		const bool previousSoftwareOnly = source->m_forceSoftwareVideoDecoder;
 		const std::map<AVCodecID, const AVCodec *> previousCodecs = source->m_selectedCodecs;
 
 		if (!readSettings(settings, source)) {
@@ -1051,6 +1056,7 @@ void PluginSource::OnUpdate(void *data, obs_data_t *settings) {
 
 		if (source->m_protocol == previousProtocol && source->m_streamId == previousStreamId &&
 		    source->m_selectedCodecs == previousCodecs &&
+		    source->m_forceSoftwareVideoDecoder == previousSoftwareOnly &&
 		    (source->m_protocol != StreamProtocol::Pull || newUrl == previousUrl)) {
 			if (source->m_srtLatencyMs != previousSrtLatencyMs) {
 				source->scheduleAppQrCodes(source->m_protocol != StreamProtocol::Pull);

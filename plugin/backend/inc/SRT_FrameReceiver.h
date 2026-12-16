@@ -124,7 +124,8 @@ public:
 	~SRT_FrameReceiver();
 
 	void connectReceiver(std::function<void(const obs_source_frame &)> &&frameCallback,
-			     std::function<void(const obs_source_audio &)> &&audioCallback);
+			     std::function<void(const obs_source_audio &)> &&audioCallback,
+			     bool forceSoftwareVideoDecoder = false);
 	void disconnectReceiver();
 
 	NO_DISCARD bool active();
@@ -146,7 +147,6 @@ private:
 
 	enum class HwTransferMode : uint8_t { Probe, DirectMap, CopyTransfer };
 
-	void startReceiver();
 	void stopReceiver();
 	void closeStream();
 
@@ -205,6 +205,7 @@ private:
 
 	std::atomic<bool> m_active{false};
 	std::atomic<bool> m_interruptStop{false};
+	std::atomic<const char *> m_workerStage{"starting"};
 	std::jthread m_frameReceiverThread{};
 	uint16_t m_port{0};
 
