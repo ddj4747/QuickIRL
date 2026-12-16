@@ -402,6 +402,13 @@ bool SRT_FrameReceiver::transferHardwareFrame(AVFrame *input, AVFrame *&output, 
 		dst->height = src->height;
 	};
 
+	// Only VideoToolbox frames live in ordinary (unified) memory. DXVA2/D3D11VA/VAAPI/CUDA "maps" lock a
+	// video-memory surface and return uncached memory that OBS would then copy slowly while holding its
+	// async-frame lock, stalling OBS's video thread. Those go through av_hwframe_transfer_data instead.
+	if (m_hwTransferMode == HwTransferMode::Probe && input->format != AV_PIX_FMT_VIDEOTOOLBOX) {
+		m_hwTransferMode = HwTransferMode::CopyTransfer;
+	}
+
 	if (m_hwTransferMode == HwTransferMode::Probe || m_hwTransferMode == HwTransferMode::DirectMap) {
 		av_frame_unref(m_cpuTransferFrame.get());
 		const int mapRet = av_hwframe_map(m_cpuTransferFrame.get(), input,
