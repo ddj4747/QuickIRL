@@ -240,7 +240,7 @@ if not os.path.exists(obs_dir):
 
 
 def install_required_packages():
-    if not required_packages or _truthy(os.environ.get("CI")):
+    if not required_packages:
         return
 
     if package_update_cmd:
