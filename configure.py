@@ -268,7 +268,8 @@ def run_conan_install(build_type: str, arch: str | None = None, output_folder: s
         ".",
         "-pr:a", str(LOCAL_CONAN_PROFILE),
         "-c", f'user.plugin:obs_location="{obs_dir}"',
-        "-o", f"&:with_relay={'True' if build_relay else 'False'}",
+        # Quoted: the command runs through a shell, where a bare & would background or split it.
+        "-o", '"&:with_relay=%s"' % ("True" if build_relay else "False"),
         common_build_missing,
         f"-s compiler.cppstd={cppstd}",
         f"-s build_type={build_type}"
