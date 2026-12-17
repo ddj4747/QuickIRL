@@ -9,6 +9,7 @@
 #include <QSizePolicy>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <cmath>
 
 AppQrRow::AppQrRow(QWidget *parent) : QWidget(parent) {
 	setObjectName(QStringLiteral("pluginSourceQrRow"));
@@ -26,7 +27,7 @@ AppQrRow::AppQrRow(QWidget *parent) : QWidget(parent) {
 		cell->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
 		auto *cellLayout = new QVBoxLayout(cell);
 		cellLayout->setContentsMargins(0, 0, 0, 0);
-		cellLayout->setSpacing(6);
+		cellLayout->setSpacing(c_cellSpacing);
 
 		auto *title = new QLabel(QString::fromUtf8(titles[index]), cell);
 		title->setAlignment(Qt::AlignCenter);
@@ -42,10 +43,15 @@ AppQrRow::AppQrRow(QWidget *parent) : QWidget(parent) {
 }
 
 void AppQrRow::setLinks(const QString &larixLink, const QString &moblinLink, const QString &irlProLink) {
-	m_links[0] = larixLink;
-	m_links[1] = moblinLink;
-	m_links[2] = irlProLink;
+	const QString incoming[c_count] = {larixLink, moblinLink, irlProLink};
 	for (int index = 0; index < c_count; ++index) {
+		if (m_links[index] == incoming[index]) {
+			continue;
+		}
+		m_links[index] = incoming[index];
+		m_qrPixmaps[index] = m_links[index].isEmpty()
+					     ? QPixmap()
+					     : obs_helpers::getQrFromURL(m_links[index], qrcodegen::QrCode::Ecc::LOW);
 		updatePixmap(index);
 	}
 }
@@ -99,16 +105,17 @@ void AppQrRow::updatePixmap(const int index) {
 		return;
 	}
 
-	const QPixmap qr = obs_helpers::getQrFromURL(link, qrcodegen::QrCode::Ecc::LOW);
+	const QPixmap &qr = m_qrPixmaps[index];
 	if (qr.isNull()) {
 		preview->setPixmap(QPixmap());
 		preview->setText(QStringLiteral("Could not create QR code"));
 		return;
 	}
 
-	const int modules = std::max(1, qr.width());
-	const int factor = std::max(1, m_side / modules);
-	const int pixels = modules * factor;
+	const qreal dpr = devicePixelRatioF();
+	const int targetPixels = std::max(1, static_cast<int>(std::lround(m_side * dpr)));
+	QPixmap scaled = qr.scaled(targetPixels, targetPixels, Qt::KeepAspectRatio, Qt::FastTransformation);
+	scaled.setDevicePixelRatio(dpr);
 	preview->setText(QString());
-	preview->setPixmap(qr.scaled(pixels, pixels, Qt::KeepAspectRatio, Qt::FastTransformation));
+	preview->setPixmap(scaled);
 }

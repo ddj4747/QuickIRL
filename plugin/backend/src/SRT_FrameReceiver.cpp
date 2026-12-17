@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <plugin-support.h>
 #include <util/platform.h>
+#include <util/threading.h>
 #include <media-io/video-io.h>
 
 #include <chrono>
@@ -23,15 +24,52 @@ extern "C" {
 #include <libswresample/swresample.h>
 }
 
-// ReSharper disable once CppParameterMayBeConstPtrOrRef
+const char *SRT_FrameReceiver::workerStageName(const WorkerStage stage) {
+	switch (stage) {
+	case WorkerStage::Starting:
+		return "starting";
+	case WorkerStage::OpeningStream:
+		return "opening stream";
+	case WorkerStage::ReadingPacket:
+		return "reading packet";
+	case WorkerStage::SendingVideoPacket:
+		return "sending video packet";
+	case WorkerStage::RetryingVideoPacket:
+		return "retrying video packet";
+	case WorkerStage::ReceivingVideoFrame:
+		return "receiving video frame";
+	case WorkerStage::RecoveringVideoDecoder:
+		return "recovering video decoder";
+	case WorkerStage::SwitchingToSoftwareDecoding:
+		return "switching to software decoding";
+	case WorkerStage::TransferringVideoFrame:
+		return "transferring video frame";
+	case WorkerStage::OutputtingVideoToObs:
+		return "outputting video to OBS";
+	case WorkerStage::DecodingAudio:
+		return "decoding audio";
+	case WorkerStage::RetryingAudioPacket:
+		return "retrying audio packet";
+	case WorkerStage::ReceivingAudioFrame:
+		return "receiving audio frame";
+	case WorkerStage::OutputtingAudioToObs:
+		return "outputting audio to OBS";
+	case WorkerStage::ClosingStream:
+		return "closing stream";
+	case WorkerStage::ReleasingHardwareDevices:
+		return "releasing hardware devices";
+	}
+
+	return "unknown";
+}
+
 int SRT_FrameReceiver::ffmpegInterruptCallback(void *opaque) {
 	const auto *stop = static_cast<const std::atomic<bool> *>(opaque);
 	return (stop != nullptr && stop->load()) ? 1 : 0;
 }
 
 void SRT_FrameReceiver::logFfmpegError(const int level, const char *action, const int errorCode) {
-	// FFmpeg built with MinGW reports ETIMEDOUT as -138, which av_strerror does not name.
-	if (errorCode == -138) {
+	if (errorCode == c_mingwEtimedout) {
 		obs_log(level, "SRT_FrameReceiver: %s: connection timed out", action);
 		return;
 	}
@@ -41,18 +79,10 @@ void SRT_FrameReceiver::logFfmpegError(const int level, const char *action, cons
 	obs_log(level, "SRT_FrameReceiver: %s: %s", action, errorBuffer);
 }
 
-void SRT_FrameReceiver::ffmpegLog(void *ptr, int level, const char *fmt, va_list vl) {
-	if (level > AV_LOG_WARNING)
-		return;
-	char line[1024];
-	int prefix = 1;
-	av_log_format_line(ptr, level, fmt, vl, line, sizeof(line), &prefix);
-	obs_log(LOG_INFO, "ffmpeg: %s", line);
-}
-
 video_format SRT_FrameReceiver::ffmpegToObsFormat(const AVPixelFormat format) {
 	switch (format) {
 	case AV_PIX_FMT_YUV420P:
+	case AV_PIX_FMT_YUVJ420P:
 		return VIDEO_FORMAT_I420;
 	case AV_PIX_FMT_NV12:
 		return VIDEO_FORMAT_NV12;
@@ -60,6 +90,34 @@ video_format SRT_FrameReceiver::ffmpegToObsFormat(const AVPixelFormat format) {
 		return VIDEO_FORMAT_YUY2;
 	case AV_PIX_FMT_UYVY422:
 		return VIDEO_FORMAT_UYVY;
+	case AV_PIX_FMT_YVYU422:
+		return VIDEO_FORMAT_YVYU;
+	case AV_PIX_FMT_YUV422P:
+	case AV_PIX_FMT_YUVJ422P:
+		return VIDEO_FORMAT_I422;
+	case AV_PIX_FMT_YUV444P:
+	case AV_PIX_FMT_YUVJ444P:
+		return VIDEO_FORMAT_I444;
+	case AV_PIX_FMT_YUVA420P:
+		return VIDEO_FORMAT_I40A;
+	case AV_PIX_FMT_YUVA422P:
+		return VIDEO_FORMAT_I42A;
+	case AV_PIX_FMT_YUVA444P:
+		return VIDEO_FORMAT_YUVA;
+	case AV_PIX_FMT_P010LE:
+		return VIDEO_FORMAT_P010;
+	case AV_PIX_FMT_YUV420P10LE:
+		return VIDEO_FORMAT_I010;
+	case AV_PIX_FMT_YUV422P10LE:
+		return VIDEO_FORMAT_I210;
+	case AV_PIX_FMT_BGRA:
+		return VIDEO_FORMAT_BGRA;
+	case AV_PIX_FMT_BGR0:
+		return VIDEO_FORMAT_BGRX;
+	case AV_PIX_FMT_RGBA:
+		return VIDEO_FORMAT_RGBA;
+	case AV_PIX_FMT_GRAY8:
+		return VIDEO_FORMAT_Y800;
 	default:
 		return VIDEO_FORMAT_NONE;
 	}
@@ -67,6 +125,10 @@ video_format SRT_FrameReceiver::ffmpegToObsFormat(const AVPixelFormat format) {
 
 audio_format SRT_FrameReceiver::ffmpegToObsAudioFormat(const AVSampleFormat format) {
 	switch (format) {
+	case AV_SAMPLE_FMT_U8P:
+		return AUDIO_FORMAT_U8BIT_PLANAR;
+	case AV_SAMPLE_FMT_U8:
+		return AUDIO_FORMAT_U8BIT;
 	case AV_SAMPLE_FMT_FLTP:
 		return AUDIO_FORMAT_FLOAT_PLANAR;
 	case AV_SAMPLE_FMT_FLT:
@@ -75,6 +137,10 @@ audio_format SRT_FrameReceiver::ffmpegToObsAudioFormat(const AVSampleFormat form
 		return AUDIO_FORMAT_16BIT_PLANAR;
 	case AV_SAMPLE_FMT_S16:
 		return AUDIO_FORMAT_16BIT;
+	case AV_SAMPLE_FMT_S32P:
+		return AUDIO_FORMAT_32BIT_PLANAR;
+	case AV_SAMPLE_FMT_S32:
+		return AUDIO_FORMAT_32BIT;
 	default:
 		return AUDIO_FORMAT_UNKNOWN;
 	}
@@ -110,29 +176,48 @@ bool SRT_FrameReceiver::audioCodecAllowed(const AVCodecID codecId) {
 }
 
 const AVCodec *SRT_FrameReceiver::findSoftwareDecoder(const AVCodecID codecId) {
+	constexpr int hardwareCaps = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID;
 	const AVCodec *defaultDecoder = avcodec_find_decoder(codecId);
-	if (defaultDecoder != nullptr && (defaultDecoder->capabilities & AV_CODEC_CAP_HARDWARE) == 0) {
+	if (defaultDecoder != nullptr && (defaultDecoder->capabilities & hardwareCaps) == 0) {
 		return defaultDecoder;
 	}
 
 	void *iterator = nullptr;
 	while (const AVCodec *codec = av_codec_iterate(&iterator)) {
-		if (av_codec_is_decoder(codec) && codec->id == codecId &&
-		    (codec->capabilities & AV_CODEC_CAP_HARDWARE) == 0) {
+		if (av_codec_is_decoder(codec) && codec->id == codecId && (codec->capabilities & hardwareCaps) == 0) {
 			return codec;
 		}
 	}
 
-	return defaultDecoder;
+	return nullptr;
 }
 
 void SRT_FrameReceiver::setObsColorMetadata(obs_source_frame &obsFrame, const AVFrame *frame) {
-	const video_colorspace colorSpace =
-		frame->colorspace == AVCOL_SPC_SMPTE170M || frame->colorspace == AVCOL_SPC_BT470BG ? VIDEO_CS_601
-												   : VIDEO_CS_709;
-	const video_range_type range = frame->color_range == AVCOL_RANGE_JPEG ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL;
+	const auto pixFmt = static_cast<AVPixelFormat>(frame->format);
+	const bool isJpegPixFmt = pixFmt == AV_PIX_FMT_YUVJ420P || pixFmt == AV_PIX_FMT_YUVJ422P ||
+				  pixFmt == AV_PIX_FMT_YUVJ444P;
+
+	video_colorspace colorSpace = VIDEO_CS_709;
+	video_trc trc = VIDEO_TRC_DEFAULT;
+	if (frame->color_trc == AVCOL_TRC_SMPTE2084) {
+		colorSpace = VIDEO_CS_2100_PQ;
+		trc = VIDEO_TRC_PQ;
+	} else if (frame->color_trc == AVCOL_TRC_ARIB_STD_B67) {
+		colorSpace = VIDEO_CS_2100_HLG;
+		trc = VIDEO_TRC_HLG;
+	} else if (frame->colorspace == AVCOL_SPC_SMPTE170M || frame->colorspace == AVCOL_SPC_BT470BG) {
+		colorSpace = VIDEO_CS_601;
+	} else if (frame->colorspace == AVCOL_SPC_RGB) {
+		colorSpace = VIDEO_CS_SRGB;
+	}
+
+	const video_range_type range = (frame->color_range == AVCOL_RANGE_JPEG ||
+					(frame->color_range == AVCOL_RANGE_UNSPECIFIED && isJpegPixFmt))
+					       ? VIDEO_RANGE_FULL
+					       : VIDEO_RANGE_PARTIAL;
 
 	obsFrame.full_range = range == VIDEO_RANGE_FULL;
+	obsFrame.trc = static_cast<uint8_t>(trc);
 	(void)video_format_get_parameters_for_format(colorSpace, range, obsFrame.format, obsFrame.color_matrix,
 						     obsFrame.color_range_min, obsFrame.color_range_max);
 }
@@ -237,6 +322,10 @@ const std::string &SRT_FrameReceiver::decoderWhitelist() {
 void SRT_FrameReceiver::resetHardwareDecoder() {
 	av_buffer_unref(&m_hwDeviceContext);
 	m_hardwarePixelFormat = AV_PIX_FMT_NONE;
+	m_hwTransferMode = HwTransferMode::Probe;
+	m_hwTransferSwFormat = AV_PIX_FMT_NONE;
+	m_hwTransferWidth = 0;
+	m_hwTransferHeight = 0;
 	m_usingHardwareDecoder = false;
 	m_loggedHardwareFrameTransfer = false;
 }
@@ -246,6 +335,7 @@ void SRT_FrameReceiver::releaseHardwareDeviceCache() {
 		av_buffer_unref(&entry.second);
 	}
 	m_hwDeviceCache.clear();
+	m_failedHwDeviceTypes.clear();
 }
 
 bool SRT_FrameReceiver::configureHardwareDecoder(AVCodecContext *codecContext, const AVCodec *codec) {
@@ -262,6 +352,16 @@ bool SRT_FrameReceiver::configureHardwareDecoder(AVCodecContext *codecContext, c
 			continue;
 		}
 
+		// Avoid the DXVA2 path implicated in Windows HEVC stalls. A blocked GPU call
+		// cannot be interrupted by the network callback.
+		if (codec->id == AV_CODEC_ID_HEVC && config->device_type == AV_HWDEVICE_TYPE_DXVA2) {
+			continue;
+		}
+
+		if (m_failedHwDeviceTypes.contains(config->device_type)) {
+			continue;
+		}
+
 		AVBufferRef *deviceContext = nullptr;
 		const std::map<AVHWDeviceType, AVBufferRef *>::iterator cached =
 			m_hwDeviceCache.find(config->device_type);
@@ -272,6 +372,7 @@ bool SRT_FrameReceiver::configureHardwareDecoder(AVCodecContext *codecContext, c
 			const int ret =
 				av_hwdevice_ctx_create(&createdContext, config->device_type, nullptr, nullptr, 0);
 			if (ret < 0) {
+				m_failedHwDeviceTypes.insert(config->device_type);
 				const char *deviceName = av_hwdevice_get_type_name(config->device_type);
 				char errorBuffer[AV_ERROR_MAX_STRING_SIZE] = {};
 				av_strerror(ret, errorBuffer, sizeof(errorBuffer));
@@ -313,8 +414,9 @@ bool SRT_FrameReceiver::configureHardwareDecoder(AVCodecContext *codecContext, c
 	return false;
 }
 
-bool SRT_FrameReceiver::transferHardwareFrame(AVFrame *input, AVFrame *&output) {
+bool SRT_FrameReceiver::transferHardwareFrame(AVFrame *input, AVFrame *&output, bool &unmapAfterUse) {
 	output = input;
+	unmapAfterUse = false;
 	if (!isHardwareFrame(input)) {
 		return true;
 	}
@@ -322,13 +424,6 @@ bool SRT_FrameReceiver::transferHardwareFrame(AVFrame *input, AVFrame *&output) 
 	if (!input->hw_frames_ctx) {
 		obs_log(LOG_WARNING, "SRT_FrameReceiver: received a hardware frame without a transfer context");
 		return false;
-	}
-
-	if (!m_loggedHardwareFrameTransfer) {
-		const char *formatName = av_get_pix_fmt_name(static_cast<AVPixelFormat>(input->format));
-		obs_log(LOG_INFO, "SRT_FrameReceiver: transferring %s frames to CPU for OBS",
-			formatName ? formatName : "hardware");
-		m_loggedHardwareFrameTransfer = true;
 	}
 
 	if (!m_cpuTransferFrame) {
@@ -340,19 +435,109 @@ bool SRT_FrameReceiver::transferHardwareFrame(AVFrame *input, AVFrame *&output) 
 		return false;
 	}
 
-	av_frame_unref(m_cpuTransferFrame.get());
+	auto copyColorMetadata = [](AVFrame *dst, const AVFrame *src) {
+		dst->colorspace = src->colorspace;
+		dst->color_range = src->color_range;
+		dst->color_trc = src->color_trc;
+		dst->color_primaries = src->color_primaries;
+		dst->width = src->width;
+		dst->height = src->height;
+	};
+
+	// Only VideoToolbox frames live in ordinary (unified) memory. DXVA2/D3D11VA/VAAPI/CUDA "maps" lock a
+	// video-memory surface and return uncached memory that OBS would then copy slowly while holding its
+	// async-frame lock, stalling OBS's video thread. Those go through av_hwframe_transfer_data instead.
+	if (m_hwTransferMode == HwTransferMode::Probe && input->format != AV_PIX_FMT_VIDEOTOOLBOX) {
+		m_hwTransferMode = HwTransferMode::CopyTransfer;
+	}
+
+	if (m_hwTransferMode == HwTransferMode::Probe || m_hwTransferMode == HwTransferMode::DirectMap) {
+		av_frame_unref(m_cpuTransferFrame.get());
+		const int mapRet =
+			av_hwframe_map(m_cpuTransferFrame.get(), input, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
+		if (mapRet == 0 && !isHardwareFrame(m_cpuTransferFrame.get())) {
+			m_hwTransferMode = HwTransferMode::DirectMap;
+			if (!m_loggedHardwareFrameTransfer) {
+				const char *formatName = av_get_pix_fmt_name(static_cast<AVPixelFormat>(input->format));
+				obs_log(LOG_INFO, "SRT_FrameReceiver: zero-copy mapping %s frames for OBS",
+					formatName ? formatName : "hardware");
+				m_loggedHardwareFrameTransfer = true;
+			}
+			copyColorMetadata(m_cpuTransferFrame.get(), input);
+			output = m_cpuTransferFrame.get();
+			unmapAfterUse = true;
+			return true;
+		}
+
+		av_frame_unref(m_cpuTransferFrame.get());
+		m_hwTransferMode = HwTransferMode::CopyTransfer;
+	}
+
+	if (!m_loggedHardwareFrameTransfer) {
+		const char *formatName = av_get_pix_fmt_name(static_cast<AVPixelFormat>(input->format));
+		obs_log(LOG_INFO, "SRT_FrameReceiver: transferring %s frames to CPU for OBS",
+			formatName ? formatName : "hardware");
+		m_loggedHardwareFrameTransfer = true;
+	}
+
+	const auto *hwFramesCtx = reinterpret_cast<const AVHWFramesContext *>(input->hw_frames_ctx->data);
+	const int targetWidth = hwFramesCtx && hwFramesCtx->width > 0 ? hwFramesCtx->width : input->width;
+	const int targetHeight = hwFramesCtx && hwFramesCtx->height > 0 ? hwFramesCtx->height : input->height;
+
+	if (m_hwTransferSwFormat == AV_PIX_FMT_NONE || m_hwTransferWidth != targetWidth ||
+	    m_hwTransferHeight != targetHeight || m_cpuTransferFrame->format != m_hwTransferSwFormat ||
+	    !m_cpuTransferFrame->buf[0] || !av_frame_is_writable(m_cpuTransferFrame.get())) {
+		AVPixelFormat chosenFormat = AV_PIX_FMT_NONE;
+		AVPixelFormat *formats = nullptr;
+		if (av_hwframe_transfer_get_formats(input->hw_frames_ctx, AV_HWFRAME_TRANSFER_DIRECTION_FROM, &formats,
+						    0) == 0 &&
+		    formats != nullptr) {
+			for (const AVPixelFormat *fmt = formats; *fmt != AV_PIX_FMT_NONE; ++fmt) {
+				if (ffmpegToObsFormat(*fmt) != VIDEO_FORMAT_NONE) {
+					chosenFormat = *fmt;
+					break;
+				}
+			}
+			if (chosenFormat == AV_PIX_FMT_NONE) {
+				chosenFormat = formats[0];
+			}
+			av_free(formats);
+		} else if (hwFramesCtx && hwFramesCtx->sw_format != AV_PIX_FMT_NONE) {
+			chosenFormat = hwFramesCtx->sw_format;
+		}
+
+		av_frame_unref(m_cpuTransferFrame.get());
+		m_hwTransferSwFormat = chosenFormat;
+		m_hwTransferWidth = 0;
+		m_hwTransferHeight = 0;
+		if (chosenFormat != AV_PIX_FMT_NONE) {
+			m_cpuTransferFrame->format = chosenFormat;
+			m_cpuTransferFrame->width = targetWidth;
+			m_cpuTransferFrame->height = targetHeight;
+			if (av_frame_get_buffer(m_cpuTransferFrame.get(), c_frameBufferAlignment) < 0) {
+				av_frame_unref(m_cpuTransferFrame.get());
+				m_hwTransferSwFormat = AV_PIX_FMT_NONE;
+			} else {
+				m_hwTransferWidth = targetWidth;
+				m_hwTransferHeight = targetHeight;
+			}
+		}
+	} else {
+		m_cpuTransferFrame->width = targetWidth;
+		m_cpuTransferFrame->height = targetHeight;
+	}
+
 	const int ret = av_hwframe_transfer_data(m_cpuTransferFrame.get(), input, 0);
 	if (ret < 0) {
 		logFfmpegError(LOG_WARNING, "hardware frame transfer to CPU failed", ret);
-		return false;
-	}
-
-	if (const int propsRet = av_frame_copy_props(m_cpuTransferFrame.get(), input); propsRet < 0) {
-		logFfmpegError(LOG_WARNING, "copying transferred frame properties failed", propsRet);
 		av_frame_unref(m_cpuTransferFrame.get());
+		m_hwTransferSwFormat = AV_PIX_FMT_NONE;
+		m_hwTransferWidth = 0;
+		m_hwTransferHeight = 0;
 		return false;
 	}
 
+	copyColorMetadata(m_cpuTransferFrame.get(), input);
 	output = m_cpuTransferFrame.get();
 	return true;
 }
@@ -368,39 +553,41 @@ SRT_FrameReceiver::SRT_FrameReceiver(const uint16_t port, std::string streamID,
 
 SRT_FrameReceiver::~SRT_FrameReceiver() {
 	disconnectReceiver();
-	releaseHardwareDeviceCache();
 }
 
-void SRT_FrameReceiver::connectReceiver(std::function<void(obs_source_frame)> &&frameCallback,
-					std::function<void(obs_source_audio)> &&audioCallback) {
-
+void SRT_FrameReceiver::connectReceiver(std::function<void(const obs_source_frame &)> &&frameCallback,
+					std::function<void(const obs_source_audio &)> &&audioCallback,
+					const bool forceSoftwareVideoDecoder) {
 	std::lock_guard<std::mutex> lock(m_mutex);
 
-	if (m_active.load()) {
+	if (m_active.load() || m_frameReceiverThread.joinable()) {
+		m_active.store(false);
 		stopReceiver();
 	}
 
-	{
-		std::lock_guard<std::mutex> callbackLock(m_callbackMutex);
-		m_frameCallback = std::move(frameCallback);
-		m_audioCallback = std::move(audioCallback);
-	}
+	m_frameCallback = std::move(frameCallback);
+	m_audioCallback = std::move(audioCallback);
 
+	m_forceSoftwareVideoDecoder = forceSoftwareVideoDecoder;
+	m_workerStage.store(WorkerStage::Starting, std::memory_order_relaxed);
+	m_interruptStop.store(false);
 	m_active.store(true);
-	startReceiver();
+	m_frameReceiverThread = std::jthread([this](const std::stop_token &token) {
+		receiveThread(token);
+		closeStream();
+		m_workerStage.store(WorkerStage::ReleasingHardwareDevices, std::memory_order_relaxed);
+		releaseHardwareDeviceCache();
+	});
 }
 
 void SRT_FrameReceiver::disconnectReceiver() {
 	std::lock_guard<std::mutex> lock(m_mutex);
 
-	{
-		std::lock_guard<std::mutex> callbackLock(m_callbackMutex);
-		m_frameCallback = nullptr;
-		m_audioCallback = nullptr;
-	}
-
 	m_active.store(false);
 	stopReceiver();
+
+	m_frameCallback = nullptr;
+	m_audioCallback = nullptr;
 }
 
 bool SRT_FrameReceiver::active() {
@@ -408,13 +595,11 @@ bool SRT_FrameReceiver::active() {
 }
 
 uint32_t SRT_FrameReceiver::getBitrate() {
-	constexpr uint64_t steadyWindowNs = 500000000ULL;
-	constexpr uint64_t initialWindowNs = 100000000ULL;
 	const uint64_t now = os_gettime_ns();
 	const uint64_t last = m_bitrateLastCheck.load();
 	const uint64_t windowNs = (m_lastBitrate.load() == 0 && m_videoDecoded.load() && m_bitCount.load() > 0)
-					  ? initialWindowNs
-					  : steadyWindowNs;
+					  ? c_bitrateInitialWindowNs
+					  : c_bitrateSteadyWindowNs;
 	if (last != 0 && now - last < windowNs) {
 		return m_lastBitrate.load();
 	}
@@ -431,8 +616,12 @@ uint32_t SRT_FrameReceiver::getBitrate() {
 		return m_lastBitrate.load();
 	}
 
-	const uint32_t bitrate = static_cast<uint32_t>((byteCount * 8 * 1000000000ULL) / elapsedNs);
-	m_lastBitrate.store(bitrate);
+	const uint32_t bitrate = static_cast<uint32_t>((byteCount * c_bitsPerByte * c_nsPerSecond) / elapsedNs);
+	const uint32_t previous = m_lastBitrate.exchange(bitrate);
+	if (previous != 0 && bitrate == 0 && m_videoDecoded.load() && !m_interruptStop.load()) {
+		obs_log(LOG_WARNING, "SRT_FrameReceiver: bitrate dropped to zero on port %u while %s", m_port,
+			workerStageName(m_workerStage.load(std::memory_order_relaxed)));
+	}
 	return bitrate;
 }
 
@@ -440,24 +629,21 @@ int SRT_FrameReceiver::videoCodec() const {
 	return m_videoCodecId.load(std::memory_order_relaxed);
 }
 
-void SRT_FrameReceiver::startReceiver() {
-	m_forceSoftwareVideoDecoder = false;
-	m_interruptStop.store(false);
-	m_frameReceiverThread = std::jthread([this](const std::stop_token &token) { receiveThread(token); });
-}
-
 void SRT_FrameReceiver::stopReceiver() {
 	m_interruptStop.store(true);
 	m_frameReceiverThread.request_stop();
+	m_retryCv.notify_all();
 
 	if (m_frameReceiverThread.joinable()) {
+		obs_log(LOG_INFO, "SRT_FrameReceiver: stopping on port %u while %s", m_port,
+			workerStageName(m_workerStage.load(std::memory_order_relaxed)));
 		m_frameReceiverThread.join();
+		obs_log(LOG_INFO, "SRT_FrameReceiver: stopped");
 	}
-
-	closeStream();
 }
 
 void SRT_FrameReceiver::closeStream() {
+	m_workerStage.store(WorkerStage::ClosingStream, std::memory_order_relaxed);
 	m_cpuTransferFrame.reset();
 	m_avCodecContext.reset();
 	resetHardwareDecoder();
@@ -467,19 +653,21 @@ void SRT_FrameReceiver::closeStream() {
 	m_scaledBuffer.reset();
 	m_swrContext.reset();
 	m_convertedAudio.reset();
+	av_channel_layout_uninit(&m_swrSrcLayout);
 	m_swrSrcFormat = AV_SAMPLE_FMT_NONE;
 	m_swrSrcRate = 0;
 	m_swrSrcChannels = 0;
 	m_videoStreamIdx = -1;
 	m_audioStreamIdx = -1;
 	m_audioDecoderFailed = false;
+	m_discoveredStreamCount = 0;
 	m_sharedClock.reset();
 	m_videoFallbackClock.reset();
 	m_audioFallbackClock.reset();
 	m_lastVideoObsTs = 0;
 	m_lastAudioObsTs = 0;
 	m_lastVideoPtsNs = AV_NOPTS_VALUE;
-	m_estimatedVideoFrameNs = 33333333ULL;
+	m_estimatedVideoFrameNs = c_defaultVideoFrameNs;
 	m_consecutiveVideoErrors = 0;
 	m_videoFlushesSinceFrame = 0;
 	m_videoReopensSinceFrame = 0;
@@ -492,6 +680,8 @@ void SRT_FrameReceiver::closeStream() {
 }
 
 void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
+	os_set_thread_name("quickirl-srt-rx");
+
 	const AVPacketPtr packet(av_packet_alloc());
 	const AVFramePtr frame(av_frame_alloc());
 
@@ -510,17 +700,16 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 	bool readSinceOpen = false;
 	bool videoDecodedSinceOpen = false;
 
-	const auto waitBeforeRetry = [&token, &retryDelay]() {
-		const std::chrono::steady_clock::time_point retryAt = std::chrono::steady_clock::now() + retryDelay;
-		while (!token.stop_requested() && std::chrono::steady_clock::now() < retryAt) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(25));
-		}
+	const auto waitBeforeRetry = [this, &token, &retryDelay]() {
+		std::unique_lock<std::mutex> retryLock(m_retryMutex);
+		m_retryCv.wait_for(retryLock, token, retryDelay, [&token]() { return token.stop_requested(); });
 		retryDelay = std::min(retryDelay * 2, c_reconnectRetryMax);
 	};
 
 	while (!token.stop_requested()) {
 		if (!m_avFormatContext) {
 			closeStream();
+			m_workerStage.store(WorkerStage::OpeningStream, std::memory_order_relaxed);
 			const std::chrono::steady_clock::time_point attemptStart = std::chrono::steady_clock::now();
 			if (!openStream()) {
 				if (std::chrono::steady_clock::now() - attemptStart >= c_reconnectRetryMax) {
@@ -533,15 +722,15 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 			videoDecodedSinceOpen = false;
 		}
 
+		m_workerStage.store(WorkerStage::ReadingPacket, std::memory_order_relaxed);
 		const int ret = av_read_frame(m_avFormatContext.get(), packet.get());
+		if (token.stop_requested()) {
+			break;
+		}
 		if (ret < 0) {
-			if (token.stop_requested()) {
-				break;
-			}
-
 			obs_log(LOG_WARNING, "SRT_FrameReceiver: read error, reconnecting");
-			flushVideoDecoder();
-			flushAudioDecoder();
+			flushVideoDecoder(frame.get(), token);
+			flushAudioDecoder(frame.get(), token);
 			closeStream();
 			if (!readSinceOpen) {
 				waitBeforeRetry();
@@ -554,7 +743,8 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 			retryDelay = c_reconnectRetryMin;
 		}
 
-		if ((!m_avCodecContext || (!m_avAudioCodecContext && !m_audioDecoderFailed)) &&
+		const bool streamsChanged = m_avFormatContext->nb_streams != m_discoveredStreamCount;
+		if ((!m_avCodecContext || (streamsChanged && !m_avAudioCodecContext && !m_audioDecoderFailed)) &&
 		    m_avFormatContext->nb_streams > 0) {
 			if (!discoverDecoders()) {
 				av_packet_unref(packet.get());
@@ -571,7 +761,7 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 		if (packet->stream_index == m_videoStreamIdx && m_avCodecContext) {
 			if ((packet->flags & AV_PKT_FLAG_CORRUPT) != 0) {
 				const uint64_t nowNs = os_gettime_ns();
-				if (m_lastCorruptLogNs == 0 || nowNs - m_lastCorruptLogNs >= 2000000000ULL) {
+				if (m_lastCorruptLogNs == 0 || nowNs - m_lastCorruptLogNs >= c_errorLogIntervalNs) {
 					m_lastCorruptLogNs = nowNs;
 					obs_log(LOG_WARNING,
 						"SRT_FrameReceiver: dropping corrupt video packet during network loss");
@@ -582,12 +772,15 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 
 			bool reconnectWithSoftwareDecoder = false;
 			int receiveErrors = 0;
+			int lastReceiveError = 0;
+			m_workerStage.store(WorkerStage::SendingVideoPacket, std::memory_order_relaxed);
 			int sendRet = avcodec_send_packet(m_avCodecContext.get(), packet.get());
 			if (sendRet == AVERROR(EAGAIN)) {
-				// Decoder output buffer is full: drain frames first, then retry sending this packet.
 				drainVideoFrames(frame.get(), videoDecodedSinceOpen, packet->size,
-						 reconnectWithSoftwareDecoder, receiveErrors);
-				if (!reconnectWithSoftwareDecoder) {
+						 reconnectWithSoftwareDecoder, receiveErrors, lastReceiveError);
+				if (!reconnectWithSoftwareDecoder && !token.stop_requested()) {
+					m_workerStage.store(WorkerStage::RetryingVideoPacket,
+							    std::memory_order_relaxed);
 					sendRet = avcodec_send_packet(m_avCodecContext.get(), packet.get());
 				}
 			}
@@ -596,16 +789,22 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 				// Always drain after send (even on send errors like VideoToolbox -12909) so buffered
 				// frames cannot wedge the decoder into permanent AVERROR(EAGAIN).
 				drainVideoFrames(frame.get(), videoDecodedSinceOpen, packet->size,
-						 reconnectWithSoftwareDecoder, receiveErrors);
+						 reconnectWithSoftwareDecoder, receiveErrors, lastReceiveError);
+			}
+
+			if (token.stop_requested()) {
+				break;
 			}
 
 			if (!reconnectWithSoftwareDecoder && (sendRet < 0 || receiveErrors > 0)) {
+				m_workerStage.store(WorkerStage::RecoveringVideoDecoder, std::memory_order_relaxed);
 				if (sendRet < 0) {
 					logRateLimitedDecodeError("sending video packet to decoder failed", sendRet,
 								  m_lastVideoErrorLogNs);
 				}
 
-				if (!recoverVideoDecoder(sendRet, reconnectWithSoftwareDecoder)) {
+				const int effectiveError = sendRet < 0 ? sendRet : lastReceiveError;
+				if (!recoverVideoDecoder(effectiveError, reconnectWithSoftwareDecoder)) {
 					av_packet_unref(packet.get());
 					closeStream();
 					waitBeforeRetry();
@@ -613,7 +812,9 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 				}
 			}
 
-			if (reconnectWithSoftwareDecoder) {
+			if (reconnectWithSoftwareDecoder && !token.stop_requested()) {
+				m_workerStage.store(WorkerStage::SwitchingToSoftwareDecoding,
+						    std::memory_order_relaxed);
 				obs_log(LOG_WARNING,
 					"SRT_FrameReceiver: hardware decoding failed; switching to software decoding");
 				m_avCodecContext.reset();
@@ -636,9 +837,14 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 				continue;
 			}
 
+			m_workerStage.store(WorkerStage::DecodingAudio, std::memory_order_relaxed);
 			int sendRet = avcodec_send_packet(m_avAudioCodecContext.get(), packet.get());
 			if (sendRet == AVERROR(EAGAIN)) {
 				drainAudioFrames(frame.get());
+				if (token.stop_requested()) {
+					break;
+				}
+				m_workerStage.store(WorkerStage::RetryingAudioPacket, std::memory_order_relaxed);
 				sendRet = avcodec_send_packet(m_avAudioCodecContext.get(), packet.get());
 			}
 
@@ -659,15 +865,17 @@ void SRT_FrameReceiver::receiveThread(const std::stop_token &token) {
 
 void SRT_FrameReceiver::logRateLimitedDecodeError(const char *action, const int errorCode, uint64_t &lastLogNs) {
 	const uint64_t nowNs = os_gettime_ns();
-	if (lastLogNs == 0 || nowNs - lastLogNs >= 2000000000ULL) {
+	if (lastLogNs == 0 || nowNs - lastLogNs >= c_errorLogIntervalNs) {
 		lastLogNs = nowNs;
 		logFfmpegError(LOG_WARNING, action, errorCode);
 	}
 }
 
 void SRT_FrameReceiver::drainVideoFrames(AVFrame *frame, bool &videoDecodedSinceOpen, const int packetSize,
-					 bool &reconnectWithSoftwareDecoder, int &receiveErrors) {
-	for (;;) {
+					 bool &reconnectWithSoftwareDecoder, int &receiveErrors,
+					 int &lastReceiveError) {
+	while (!m_interruptStop.load()) {
+		m_workerStage.store(WorkerStage::ReceivingVideoFrame, std::memory_order_relaxed);
 		const int receiveRet = avcodec_receive_frame(m_avCodecContext.get(), frame);
 		if (receiveRet == AVERROR(EAGAIN) || receiveRet == AVERROR_EOF) {
 			break;
@@ -675,6 +883,7 @@ void SRT_FrameReceiver::drainVideoFrames(AVFrame *frame, bool &videoDecodedSince
 
 		if (receiveRet < 0) {
 			++receiveErrors;
+			lastReceiveError = receiveRet;
 			logRateLimitedDecodeError("receiving video frame from decoder failed", receiveRet,
 						  m_lastVideoErrorLogNs);
 			break;
@@ -686,17 +895,16 @@ void SRT_FrameReceiver::drainVideoFrames(AVFrame *frame, bool &videoDecodedSince
 
 		if (!videoDecodedSinceOpen) {
 			videoDecodedSinceOpen = true;
-			// Anchor the first bitrate window at the first visible frame so pre-IDR
-			// wait time does not dilute the initial bitrate reported to the switcher.
 			m_bitCount.store(packetSize > 0 ? static_cast<uint64_t>(packetSize) : 0ULL);
 			m_bitrateLastCheck.store(os_gettime_ns());
 			m_videoDecoded.store(true);
 		}
 
+		const bool wasSoftwareForced = m_forceSoftwareVideoDecoder;
 		submitFrame(frame);
 		av_frame_unref(frame);
 
-		if (m_forceSoftwareVideoDecoder) {
+		if (!wasSoftwareForced && m_forceSoftwareVideoDecoder) {
 			reconnectWithSoftwareDecoder = true;
 			break;
 		}
@@ -704,7 +912,8 @@ void SRT_FrameReceiver::drainVideoFrames(AVFrame *frame, bool &videoDecodedSince
 }
 
 void SRT_FrameReceiver::drainAudioFrames(AVFrame *frame) {
-	for (;;) {
+	while (!m_interruptStop.load()) {
+		m_workerStage.store(WorkerStage::ReceivingAudioFrame, std::memory_order_relaxed);
 		const int receiveRet = avcodec_receive_frame(m_avAudioCodecContext.get(), frame);
 		if (receiveRet == AVERROR(EAGAIN) || receiveRet == AVERROR_EOF) {
 			break;
@@ -722,8 +931,6 @@ void SRT_FrameReceiver::drainAudioFrames(AVFrame *frame) {
 }
 
 bool SRT_FrameReceiver::recoverVideoDecoder(const int lastError, bool &reconnectWithSoftwareDecoder) {
-	// Normal bitstream/reference-frame errors while waiting for the next keyframe after
-	// packet loss do not indicate a wedged decoder and must not disable hardware decoding.
 	if (lastError == AVERROR_INVALIDDATA) {
 		return true;
 	}
@@ -731,11 +938,11 @@ bool SRT_FrameReceiver::recoverVideoDecoder(const int lastError, bool &reconnect
 	++m_consecutiveVideoErrors;
 
 	const bool immediateReset = (lastError == AVERROR_EXTERNAL || lastError == AVERROR(EAGAIN));
-	if (!immediateReset && m_consecutiveVideoErrors < 3) {
+	if (!immediateReset && m_consecutiveVideoErrors < c_maxConsecutiveVideoErrors) {
 		return true;
 	}
 
-	if (m_videoFlushesSinceFrame < 2) {
+	if (m_videoFlushesSinceFrame < c_maxVideoFlushesBeforeReopen) {
 		obs_log(LOG_INFO, "SRT_FrameReceiver: flushing video decoder to recover from stream error");
 		avcodec_flush_buffers(m_avCodecContext.get());
 		++m_videoFlushesSinceFrame;
@@ -743,7 +950,7 @@ bool SRT_FrameReceiver::recoverVideoDecoder(const int lastError, bool &reconnect
 		return true;
 	}
 
-	if (m_videoReopensSinceFrame < 2 && m_avFormatContext && m_videoStreamIdx >= 0 &&
+	if (m_videoReopensSinceFrame < c_maxVideoReopensBeforeFallback && m_avFormatContext && m_videoStreamIdx >= 0 &&
 	    m_videoStreamIdx < static_cast<int>(m_avFormatContext->nb_streams)) {
 		obs_log(LOG_WARNING, "SRT_FrameReceiver: recreating video decoder in-place after persistent errors");
 		m_avCodecContext.reset();
@@ -769,14 +976,6 @@ bool SRT_FrameReceiver::recoverVideoDecoder(const int lastError, bool &reconnect
 
 std::optional<uint64_t> SRT_FrameReceiver::computePresentationTimestamp(const AVFrame *frame, const int streamIdx,
 									const bool isVideo) {
-	constexpr int64_t c_maxClockDriftNs = 1500000000LL;
-	constexpr uint64_t c_audioLeadNs = 45000000ULL;
-	constexpr int64_t c_lagToleranceNs = 20000000LL;
-	constexpr int64_t c_maxBurstAheadNs = 140000000LL;
-	constexpr uint64_t c_minVideoStepNs = 5000000ULL;
-	constexpr uint64_t c_maxVideoStepNs = 80000000ULL;
-	constexpr uint64_t c_obsResetJumpNs = 2100000000ULL;
-	constexpr uint64_t c_backwardsResetNs = 500000000ULL;
 	const uint64_t nowNs = os_gettime_ns();
 	const uint64_t defaultObsNs = nowNs + c_audioLeadNs;
 
@@ -792,7 +991,7 @@ std::optional<uint64_t> SRT_FrameReceiver::computePresentationTimestamp(const AV
 		return defaultObsNs;
 	}
 
-	const int64_t ptsNs = av_rescale_q(rawPts, stream->time_base, AVRational{1, 1000000000});
+	const int64_t ptsNs = av_rescale_q(rawPts, stream->time_base, AVRational{1, c_nsPerSecondInt});
 	StreamClock &trackClock = isVideo ? m_videoFallbackClock : m_audioFallbackClock;
 	StreamClock *activeClock = &m_sharedClock;
 	int64_t candidate = static_cast<int64_t>(nowNs);
@@ -810,7 +1009,6 @@ std::optional<uint64_t> SRT_FrameReceiver::computePresentationTimestamp(const AV
 			candidate = sharedCandidate;
 			trackClock.reset();
 		} else {
-			// Either this track uses a different PTS epoch or a >1.5s discontinuity occurred.
 			activeClock = &trackClock;
 			if (!trackClock.anchored) {
 				trackClock.anchored = true;
@@ -836,11 +1034,6 @@ std::optional<uint64_t> SRT_FrameReceiver::computePresentationTimestamp(const AV
 		}
 	}
 
-	// Keep the live clock pinned to wall time:
-	// 1. If packets arrived late (TCP stall / cellular dip), advance the anchor so audio timestamps
-	//    never fall behind OBS's mixer clock and ratchet up permanent global audio buffering.
-	// 2. If packets arrive faster than real time (draining a TCP backlog), pull the anchor back and
-	//    skip excess stale frames so playback snaps back to the live edge.
 	const int64_t nowSigned = static_cast<int64_t>(nowNs);
 	if (candidate < nowSigned - c_lagToleranceNs) {
 		activeClock->anchorPtsNs = ptsNs;
@@ -852,7 +1045,7 @@ std::optional<uint64_t> SRT_FrameReceiver::computePresentationTimestamp(const AV
 		candidate = nowSigned + c_maxBurstAheadNs;
 
 		if (!isVideo || m_lastVideoObsTs != 0) {
-			if (m_lastCatchUpLogNs == 0 || nowNs - m_lastCatchUpLogNs >= 5000000000ULL) {
+			if (m_lastCatchUpLogNs == 0 || nowNs - m_lastCatchUpLogNs >= c_catchUpLogIntervalNs) {
 				m_lastCatchUpLogNs = nowNs;
 				obs_log(LOG_INFO,
 					"SRT_FrameReceiver: skipping stale buffered frames to stay at live edge");
@@ -865,9 +1058,14 @@ std::optional<uint64_t> SRT_FrameReceiver::computePresentationTimestamp(const AV
 
 	if (!isVideo) {
 		uint64_t mappedNs = desiredNs;
-		if (m_lastAudioObsTs != 0 && mappedNs < m_lastAudioObsTs) {
+		if (m_lastAudioObsTs != 0 && mappedNs <= m_lastAudioObsTs) {
 			if (m_lastAudioObsTs - mappedNs > c_backwardsResetNs) {
 				mappedNs = defaultObsNs;
+			} else if (frame->sample_rate > 0 && frame->nb_samples > 0) {
+				const uint64_t frameDurNs = static_cast<uint64_t>(
+					av_rescale_q(frame->nb_samples, AVRational{1, frame->sample_rate},
+						     AVRational{1, c_nsPerSecondInt}));
+				mappedNs = m_lastAudioObsTs + std::max<uint64_t>(frameDurNs, 1ULL);
 			} else {
 				mappedNs = m_lastAudioObsTs + 1;
 			}
@@ -879,24 +1077,17 @@ std::optional<uint64_t> SRT_FrameReceiver::computePresentationTimestamp(const AV
 
 	uint64_t mappedNs = desiredNs;
 	if (m_lastVideoObsTs != 0) {
-		uint64_t frameStepNs = m_estimatedVideoFrameNs;
 		if (m_lastVideoPtsNs != AV_NOPTS_VALUE && ptsNs > m_lastVideoPtsNs) {
 			const uint64_t ptsStepNs = static_cast<uint64_t>(ptsNs - m_lastVideoPtsNs);
 			if (ptsStepNs >= c_minVideoStepNs && ptsStepNs <= c_maxVideoStepNs) {
 				m_estimatedVideoFrameNs = ptsStepNs;
-				frameStepNs = ptsStepNs;
-			} else if (ptsStepNs < c_minVideoStepNs) {
-				frameStepNs = std::max<uint64_t>(ptsStepNs, 1ULL);
 			}
 		}
 
 		if (desiredNs > m_lastVideoObsTs) {
 			const uint64_t jumpNs = desiredNs - m_lastVideoObsTs;
 			if (jumpNs > c_maxVideoStepNs && jumpNs <= c_obsResetJumpNs) {
-				// libobs freezes source->last_frame_ts while async_frames is empty during a stall.
-				// A 100ms-2000ms forward timestamp jump would make OBS stall and permanently buffer
-				// that gap, so advance by one frame interval until either steady or >MAX_TS_VAR.
-				mappedNs = m_lastVideoObsTs + frameStepNs;
+				mappedNs = m_lastVideoObsTs + std::min(jumpNs, c_maxVideoStepNs);
 			}
 		} else if (m_lastVideoObsTs - desiredNs > c_backwardsResetNs) {
 			mappedNs = defaultObsNs;
@@ -910,8 +1101,8 @@ std::optional<uint64_t> SRT_FrameReceiver::computePresentationTimestamp(const AV
 	return mappedNs;
 }
 
-void SRT_FrameReceiver::flushVideoDecoder() {
-	if (!m_avCodecContext) {
+void SRT_FrameReceiver::flushVideoDecoder(AVFrame *frame, const std::stop_token &token) {
+	if (!m_avCodecContext || !frame) {
 		return;
 	}
 
@@ -921,14 +1112,8 @@ void SRT_FrameReceiver::flushVideoDecoder() {
 		return;
 	}
 
-	const AVFramePtr frame(av_frame_alloc());
-	if (!frame) {
-		obs_log(LOG_WARNING, "SRT_FrameReceiver: failed to allocate video flush frame");
-		return;
-	}
-
-	for (;;) {
-		const int receiveRet = avcodec_receive_frame(m_avCodecContext.get(), frame.get());
+	while (!token.stop_requested()) {
+		const int receiveRet = avcodec_receive_frame(m_avCodecContext.get(), frame);
 		if (receiveRet == AVERROR(EAGAIN) || receiveRet == AVERROR_EOF) {
 			break;
 		}
@@ -938,13 +1123,13 @@ void SRT_FrameReceiver::flushVideoDecoder() {
 			break;
 		}
 
-		submitFrame(frame.get());
-		av_frame_unref(frame.get());
+		submitFrame(frame);
+		av_frame_unref(frame);
 	}
 }
 
-void SRT_FrameReceiver::flushAudioDecoder() {
-	if (!m_avAudioCodecContext) {
+void SRT_FrameReceiver::flushAudioDecoder(AVFrame *frame, const std::stop_token &token) {
+	if (!m_avAudioCodecContext || !frame) {
 		return;
 	}
 
@@ -954,14 +1139,8 @@ void SRT_FrameReceiver::flushAudioDecoder() {
 		return;
 	}
 
-	const AVFramePtr frame(av_frame_alloc());
-	if (!frame) {
-		obs_log(LOG_WARNING, "SRT_FrameReceiver: failed to allocate audio flush frame");
-		return;
-	}
-
-	for (;;) {
-		const int receiveRet = avcodec_receive_frame(m_avAudioCodecContext.get(), frame.get());
+	while (!token.stop_requested()) {
+		const int receiveRet = avcodec_receive_frame(m_avAudioCodecContext.get(), frame);
 		if (receiveRet == AVERROR(EAGAIN) || receiveRet == AVERROR_EOF) {
 			break;
 		}
@@ -971,8 +1150,8 @@ void SRT_FrameReceiver::flushAudioDecoder() {
 			break;
 		}
 
-		submitAudio(frame.get());
-		av_frame_unref(frame.get());
+		submitAudio(frame);
+		av_frame_unref(frame);
 	}
 }
 
@@ -997,7 +1176,6 @@ bool SRT_FrameReceiver::openVideoDecoder(const AVCodecParameters *parameters) {
 		}
 
 		codecContext->max_pixels = c_maxPixels;
-		// Slice threading avoids multi-frame pipeline buffering without breaking DPB reordering.
 		codecContext->thread_type = FF_THREAD_SLICE;
 		if (enableHardware) {
 			(void)configureHardwareDecoder(codecContext.get(), codec);
@@ -1033,10 +1211,17 @@ bool SRT_FrameReceiver::openVideoDecoder(const AVCodecParameters *parameters) {
 		if (softwareCodec != codec) {
 			obs_log(LOG_WARNING, "SRT_FrameReceiver: falling back from decoder %s to %s", codec->name,
 				softwareCodec->name);
+			codec = softwareCodec;
+			if (!m_forceSoftwareVideoDecoder) {
+				codecContext = createContext(codec, true);
+			}
+		} else {
+			codec = softwareCodec;
 		}
 
-		codec = softwareCodec;
-		codecContext = createContext(codec, false);
+		if (!codecContext) {
+			codecContext = createContext(codec, false);
+		}
 		if (!codecContext) {
 			return false;
 		}
@@ -1125,6 +1310,7 @@ bool SRT_FrameReceiver::discoverDecoders() {
 		}
 	}
 
+	m_discoveredStreamCount = m_avFormatContext->nb_streams;
 	return true;
 }
 
@@ -1146,36 +1332,32 @@ bool SRT_FrameReceiver::openStream() {
 		return false;
 	}
 
-	av_log_set_callback(ffmpegLog);
-#ifdef DEBUG
-	av_log_set_level(AV_LOG_VERBOSE);
-#endif
-
-	const std::string host = m_host.find(':') != std::string::npos ? std::format("[{}]", m_host) : m_host;
+	const std::string host = (m_host.find(':') != std::string::npos && (m_host.empty() || m_host.front() != '['))
+					 ? std::format("[{}]", m_host)
+					 : m_host;
 	const AVInputFormat *inputFormat = nullptr;
 	AVDictionary *options = nullptr;
 	std::string url;
 
 	if (m_transport == Transport::RTSP) {
 		av_dict_set(&options, "rtsp_transport", "tcp", 0);
-		av_dict_set(&options, "timeout", "20000000", 0);
+		av_dict_set(&options, "tcp_nodelay", "1", 0);
+		av_dict_set(&options, "timeout", c_rtspTimeoutUs, 0);
 		av_dict_set(&options, "max_delay", "0", 0);
 		av_dict_set(&options, "fpsprobesize", "0", 0);
 		url = std::format("rtsp://{}:{}/{}", host, m_port, m_streamID);
 	} else {
-		// SRT from MediaMTX and go-irl always carries MPEG-TS; specifying the format skips
-		// container probing and lets PAT/PMT open decoders without waiting for find_stream_info.
+		// Do not set rw_timeout on SRT: libsrt detects dead peers via peeridleto (5s),
+		// whereas rw_timeout causes idle go-irl sockets to time out and reconnect.
 		inputFormat = av_find_input_format("mpegts");
-		const char *const srtLatencyUs = isLoopbackHost(m_host) ? "20000" : "250000";
+		const char *const srtLatencyUs = isLoopbackHost(m_host) ? c_srtLoopbackLatencyUs : c_srtRemoteLatencyUs;
 		av_dict_set(&options, "mode", "caller", 0);
-		av_dict_set(&options, "connect_timeout", "5000", 0);
-		av_dict_set(&options, "listen_timeout", "5000000", 0);
-		av_dict_set(&options, "rw_timeout", "20000000", 0);
+		av_dict_set(&options, "connect_timeout", c_srtConnectTimeoutMs, 0);
 		av_dict_set(&options, "transtype", "live", 0);
 		av_dict_set(&options, "latency", srtLatencyUs, 0);
 		av_dict_set(&options, "rcvlatency", srtLatencyUs, 0);
 		av_dict_set(&options, "peerlatency", srtLatencyUs, 0);
-		av_dict_set(&options, "probesize", "32768", 0);
+		av_dict_set(&options, "probesize", c_srtProbeSizeBytes, 0);
 		av_dict_set(&options, "analyzeduration", "0", 0);
 		av_dict_set(&options, "fpsprobesize", "0", 0);
 		av_dict_set(&options, "streamid", m_streamID.c_str(), 0);
@@ -1195,8 +1377,6 @@ bool SRT_FrameReceiver::openStream() {
 		return false;
 	}
 
-	// RTSP SDP provides complete stream descriptors up front; SRT MPEG-TS populates streams
-	// either during open_input (from PAT/PMT) or lazily as packets arrive in receiveThread().
 	if (m_transport == Transport::RTSP && formatContext->nb_streams == 0) {
 		obs_log(LOG_WARNING, "SRT_FrameReceiver: RTSP stream has no tracks");
 		return false;
@@ -1209,8 +1389,7 @@ bool SRT_FrameReceiver::openStream() {
 	}
 
 	if (m_transport == Transport::RTSP && m_videoStreamIdx < 0) {
-		// Rare fallback if SDP lacked a video codec descriptor (e.g. unusual pulled stream).
-		m_avFormatContext->max_analyze_duration = 500000;
+		m_avFormatContext->max_analyze_duration = c_rtspFallbackAnalyzeDurationUs;
 		if (avformat_find_stream_info(m_avFormatContext.get(), nullptr) < 0 || !discoverDecoders() ||
 		    m_videoStreamIdx < 0) {
 			obs_log(LOG_WARNING, "SRT_FrameReceiver: no video stream found in RTSP payload");
@@ -1227,13 +1406,7 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 		return;
 	}
 
-	std::function<void(obs_source_frame)> callback;
-	{
-		std::lock_guard<std::mutex> callbackLock(m_callbackMutex);
-		callback = m_frameCallback;
-	}
-
-	if (!callback) {
+	if (!m_active.load() || !m_frameCallback) {
 		return;
 	}
 
@@ -1242,11 +1415,24 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 		return;
 	}
 
+	m_workerStage.store(WorkerStage::TransferringVideoFrame, std::memory_order_relaxed);
 	AVFrame *cpuFrame = nullptr;
-	if (!transferHardwareFrame(frame, cpuFrame)) {
+	bool unmapAfterUse = false;
+	if (!transferHardwareFrame(frame, cpuFrame, unmapAfterUse)) {
 		m_forceSoftwareVideoDecoder = true;
 		return;
 	}
+
+	struct MappedFrameGuard {
+		AVFrame *mappedFrame = nullptr;
+
+		~MappedFrameGuard() {
+			if (mappedFrame) {
+				av_frame_unref(mappedFrame);
+			}
+		}
+	} unmapGuard{unmapAfterUse ? cpuFrame : nullptr};
+
 	frame = cpuFrame;
 
 	obs_source_frame obsFrame = {};
@@ -1257,7 +1443,15 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 	const auto srcFormat = static_cast<AVPixelFormat>(frame->format);
 	const video_format directFmt = ffmpegToObsFormat(srcFormat);
 
-	if (directFmt != VIDEO_FORMAT_NONE) {
+	bool hasNegativeLinesize = false;
+	for (int i = 0; i < MAX_AV_PLANES; i++) {
+		if (frame->linesize[i] < 0) {
+			hasNegativeLinesize = true;
+			break;
+		}
+	}
+
+	if (directFmt != VIDEO_FORMAT_NONE && !hasNegativeLinesize) {
 		for (int i = 0; i < MAX_AV_PLANES; i++) {
 			obsFrame.data[i] = frame->data[i];
 			obsFrame.linesize[i] = static_cast<uint32_t>(frame->linesize[i]);
@@ -1265,7 +1459,8 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 
 		obsFrame.format = directFmt;
 		setObsColorMetadata(obsFrame, frame);
-		callback(obsFrame);
+		m_workerStage.store(WorkerStage::OutputtingVideoToObs, std::memory_order_relaxed);
+		m_frameCallback(obsFrame);
 		return;
 	}
 
@@ -1273,7 +1468,7 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 				 m_scaledBuffer.height != frame->height || m_scaledBuffer.srcFormat != srcFormat;
 	if (scalerStale) {
 		m_swsContext.reset(sws_getContext(frame->width, frame->height, srcFormat, frame->width, frame->height,
-						  AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr));
+						  AV_PIX_FMT_YUV420P, SWS_POINT, nullptr, nullptr, nullptr));
 		if (!m_swsContext) {
 			obs_log(LOG_WARNING, "SRT_FrameReceiver: sws_getContext failed");
 			m_scaledBuffer.reset();
@@ -1282,7 +1477,7 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 
 		m_scaledBuffer.reset();
 		if (av_image_alloc(m_scaledBuffer.data, m_scaledBuffer.lineSize, frame->width, frame->height,
-				   AV_PIX_FMT_YUV420P, 1) < 0) {
+				   AV_PIX_FMT_YUV420P, c_frameBufferAlignment) < 0) {
 			obs_log(LOG_WARNING, "SRT_FrameReceiver: av_image_alloc failed");
 			m_swsContext.reset();
 			return;
@@ -1303,24 +1498,19 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 		return;
 	}
 
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < c_yuv420PlaneCount; i++) {
 		obsFrame.data[i] = m_scaledBuffer.data[i];
 		obsFrame.linesize[i] = static_cast<uint32_t>(m_scaledBuffer.lineSize[i]);
 	}
 
 	obsFrame.format = VIDEO_FORMAT_I420;
 	setObsColorMetadata(obsFrame, frame);
-	callback(obsFrame);
+	m_workerStage.store(WorkerStage::OutputtingVideoToObs, std::memory_order_relaxed);
+	m_frameCallback(obsFrame);
 }
 
 void SRT_FrameReceiver::submitAudio(AVFrame *frame) {
-	std::function<void(obs_source_audio)> callback;
-	{
-		std::lock_guard<std::mutex> callbackLock(m_callbackMutex);
-		callback = m_audioCallback;
-	}
-
-	if (!callback) {
+	if (!m_active.load() || !m_audioCallback) {
 		return;
 	}
 
@@ -1347,13 +1537,15 @@ void SRT_FrameReceiver::submitAudio(AVFrame *frame) {
 		obsAudio.format = directFmt;
 		for (int i = 0; i < MAX_AV_PLANES; i++)
 			obsAudio.data[i] = frame->data[i];
-		callback(obsAudio);
+		m_workerStage.store(WorkerStage::OutputtingAudioToObs, std::memory_order_relaxed);
+		m_audioCallback(obsAudio);
 		return;
 	}
 
 	const bool converterStale = !m_swrContext || m_swrSrcFormat != srcFormat ||
 				    m_swrSrcRate != frame->sample_rate ||
-				    m_swrSrcChannels != frame->ch_layout.nb_channels;
+				    m_swrSrcChannels != frame->ch_layout.nb_channels ||
+				    av_channel_layout_compare(&m_swrSrcLayout, &frame->ch_layout) != 0;
 	if (converterStale) {
 		m_swrContext.reset();
 		m_convertedAudio.reset();
@@ -1371,6 +1563,8 @@ void SRT_FrameReceiver::submitAudio(AVFrame *frame) {
 		m_swrSrcFormat = srcFormat;
 		m_swrSrcRate = frame->sample_rate;
 		m_swrSrcChannels = frame->ch_layout.nb_channels;
+		av_channel_layout_uninit(&m_swrSrcLayout);
+		av_channel_layout_copy(&m_swrSrcLayout, &frame->ch_layout);
 	}
 
 	const int outCapacity = swr_get_out_samples(m_swrContext.get(), frame->nb_samples);
@@ -1390,12 +1584,8 @@ void SRT_FrameReceiver::submitAudio(AVFrame *frame) {
 		m_convertedAudio.channels = frame->ch_layout.nb_channels;
 	}
 
-	const uint8_t *in[AV_NUM_DATA_POINTERS];
-	for (int i = 0; i < AV_NUM_DATA_POINTERS; i++)
-		in[i] = frame->extended_data[i];
-
-	const int converted = swr_convert(m_swrContext.get(), m_convertedAudio.data, m_convertedAudio.capacity, in,
-					  frame->nb_samples);
+	const int converted = swr_convert(m_swrContext.get(), m_convertedAudio.data, m_convertedAudio.capacity,
+					  const_cast<const uint8_t **>(frame->extended_data), frame->nb_samples);
 	if (converted <= 0) {
 		obs_log(LOG_WARNING, "SRT_FrameReceiver: swr_convert failed");
 		return;
@@ -1407,5 +1597,6 @@ void SRT_FrameReceiver::submitAudio(AVFrame *frame) {
 		obsAudio.data[i] = m_convertedAudio.data[i];
 	}
 
-	callback(obsAudio);
+	m_workerStage.store(WorkerStage::OutputtingAudioToObs, std::memory_order_relaxed);
+	m_audioCallback(obsAudio);
 }

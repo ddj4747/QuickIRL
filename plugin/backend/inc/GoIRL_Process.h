@@ -4,6 +4,8 @@
 #include <QObject>
 #include <QProcess>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <string>
 
 #ifndef NO_DISCARD
@@ -35,11 +37,19 @@ signals:
 	void serverError(ServerError error);
 
 private:
+	static constexpr qsizetype c_maxStderrBufferBytes = 64 * 1024;
+	static constexpr int c_maxPortProbeAttempts = 32;
+
+	static uint16_t sharedLocalSrtPort(uint16_t srtlaPort);
+
 	void onProcessErrorOccurred(QProcess::ProcessError error);
 	void onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
 	void readProcessError();
 	void terminateProcess();
 	void cleanupProcess();
+
+	static std::mutex s_sharedSrtPortsMutex;
+	static std::map<uint16_t, uint16_t> s_sharedSrtPorts;
 
 	QProcess *m_process{nullptr};
 	QByteArray m_stderrBuffer;

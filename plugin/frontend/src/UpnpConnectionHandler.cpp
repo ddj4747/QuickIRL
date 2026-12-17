@@ -14,22 +14,22 @@ UpnpConnectionHandler::forwardingPorts(const StreamProtocol protocol) {
 
 	switch (protocol) {
 	case StreamProtocol::SRTLA:
-		return {{5000, Protocol::UDP}};
+		return {{c_srtlaPort, Protocol::UDP}};
 
 	case StreamProtocol::SRT:
-		return {{8890, Protocol::UDP}};
+		return {{c_srtPort, Protocol::UDP}};
 
 	case StreamProtocol::RTMP:
-		return {{1935, Protocol::TCP}};
+		return {{c_rtmpPort, Protocol::TCP}};
 
 	case StreamProtocol::RTSP:
-		return {{8554, Protocol::TCP}, {8000, Protocol::UDP}, {8001, Protocol::UDP}};
+		return {{c_rtspPort, Protocol::TCP}, {c_rtpPort, Protocol::UDP}, {c_rtcpPort, Protocol::UDP}};
 
 	case StreamProtocol::WebRTC:
-		return {{8889, Protocol::TCP}, {8189, Protocol::UDP}};
+		return {{c_webRtcPort, Protocol::TCP}, {c_webRtcUdpPort, Protocol::UDP}};
 
 	case StreamProtocol::MoQ:
-		return {{8892, Protocol::TCP}, {8892, Protocol::UDP}, {8893, Protocol::UDP}};
+		return {{c_moqPort, Protocol::TCP}, {c_moqPort, Protocol::UDP}, {c_moqQuicPort, Protocol::UDP}};
 
 	default:
 		return {{PortForwarder::getAvailablePort(), Protocol::UDP}};

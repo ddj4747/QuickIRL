@@ -14,9 +14,14 @@ struct RelayConfig {
 	uint16_t rtcpPort{8001};
 	uint16_t rtmpPort{1935};
 	uint16_t webRtcPort{8889};
+	uint16_t webRtcUdpPort{8189};
 	uint16_t moqPort{8892};
 	uint16_t moqQuicPort{8893};
 	uint16_t mediaApiPort{9997};
 
 	static bool load(const QString &directory, RelayConfig &config, QString &error);
+
+private:
+	static constexpr qint64 c_maxConfigBytes = 64 * 1024;
+	static constexpr uint16_t c_maxPort = 65535;
 };

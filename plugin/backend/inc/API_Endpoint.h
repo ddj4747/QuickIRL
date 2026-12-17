@@ -22,16 +22,20 @@ public:
 	uint16_t getPort();
 	QString getIp() const;
 
-private slots:
-
 private:
 	static constexpr const char *API_SERVER_HOST = "0.0.0.0";
 	static constexpr uint16_t API_SERVER_PORT = 5643;
+	static constexpr size_t API_MAX_PAYLOAD_BYTES = 64 * 1024;
+	static constexpr int API_TIMEOUT_SECONDS = 5;
+	static constexpr unsigned long SHUTDOWN_POLL_INTERVAL_MS = 1;
 
-	static void runOnUiThread(const std::function<void()> &function);
+	static bool constantTimeEquals(const std::string &a, const std::string &b);
+	static bool runOnUiThread(const std::function<void()> &function);
+	static bool postToUiThread(std::function<void()> function);
 
 	void registerEndpoints() const;
 	bool authorize(const httplib::Request &req, httplib::Response &res) const;
+	void updatePortForwarderState(bool enabled);
 
 	std::thread m_httpThread;
 	std::atomic<bool> m_stopping{false};

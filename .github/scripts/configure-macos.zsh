@@ -28,6 +28,7 @@ fi
 cat > .env <<EOF
 DISABLE_DEBUG=true
 BUILD_TESTS=false
+BUILD_RELAY=false
 QT_DIR=${qt_dir}
 OBS_STUDIO_PATH=/
 EOF

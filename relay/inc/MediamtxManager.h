@@ -12,6 +12,7 @@
 #include <deque>
 #include <map>
 #include <string>
+#include <unordered_set>
 
 #ifndef NO_DISCARD
 #define NO_DISCARD [[nodiscard]]
@@ -58,6 +59,12 @@ private:
 		std::string ip;
 	};
 
+	struct TrackedInput {
+		StreamProtocol protocol;
+		QString mediaPath;
+		bool available{false};
+	};
+
 	void onProcessStarted();
 	void onProcessErrorOccurred(QProcess::ProcessError error);
 	void onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
@@ -66,8 +73,18 @@ private:
 	void setInputAvailability(const std::string &streamId, bool available);
 	void addInputWhenReady(const std::string &streamId, StreamProtocol protocol, const std::string &ip);
 	void flushPendingInputs();
+	void updateStatusTimerState();
 	void terminateProcess();
 	void cleanupProcess();
+	static constexpr int c_inputStatusPollMs = 1000;
+	static constexpr int c_inputStatusTimeoutMs = 2000;
+	static constexpr int c_apiRequestTimeoutMs = 5000;
+	static constexpr qsizetype c_maxOutputBufferBytes = 64 * 1024;
+	static constexpr int c_pathsListPageSize = 1000;
+	static constexpr int c_httpStatusClassDivisor = 100;
+	static constexpr int c_httpSuccessClass = 2;
+
+	static bool isHttpSuccess(const QVariant &status);
 	static QString pathName(const std::string &streamId, StreamProtocol protocol);
 	void pollInputAvailability();
 
@@ -78,8 +95,10 @@ private:
 	QByteArray m_stdoutBuffer;
 	QNetworkAccessManager *m_networkAccessManager{nullptr};
 	std::deque<PendingInput> m_pendingInputs;
-	std::map<std::string, std::pair<StreamProtocol, bool>> m_inputs;
+	std::map<std::string, TrackedInput> m_inputs;
+	std::unordered_set<std::string> m_inFlightAdds;
 	QTimer *m_inputStatusTimer{nullptr};
+	uint64_t m_processGeneration{0};
 	uint64_t m_statusPollGeneration{0};
 	bool m_statusPollPending{false};
 	bool m_statusPollDirty{false};

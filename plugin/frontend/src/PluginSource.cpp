@@ -29,6 +29,7 @@
 #include <magic_enum/magic_enum.hpp>
 #include <algorithm>
 #include <format>
+#include <utility>
 #include <QUuid>
 
 std::mutex PluginSource::s_instancesMutex;
@@ -85,11 +86,23 @@ PluginSource *PluginSource::fromSource(obs_source_t *source) {
 }
 
 void PluginSource::prepareForShutdown() {
-	std::lock_guard<std::mutex> lock(s_instancesMutex);
-	s_shutdownPrepared.store(true);
+	std::vector<obs_source_t *> sources;
+	{
+		std::lock_guard<std::mutex> lock(s_instancesMutex);
+		s_shutdownPrepared.store(true);
+		sources.reserve(s_instances.size());
+		for (PluginSource *const source : s_instances) {
+			if (obs_source_t *const ref = obs_source_get_ref(source->m_source)) {
+				sources.push_back(ref);
+			}
+		}
+	}
 
-	for (PluginSource *source : s_instances) {
-		source->prepareInstanceForShutdown();
+	for (obs_source_t *const obsSource : sources) {
+		if (PluginSource *const source = fromSource(obsSource)) {
+			source->prepareInstanceForShutdown();
+		}
+		obs_source_release(obsSource);
 	}
 	MediamtxStreamHandler::prepareForShutdown();
 }
@@ -123,27 +136,27 @@ void PluginSource::refreshConnections() {
 
 std::vector<std::pair<std::string, uint64_t>> PluginSource::getBitrates() {
 	std::lock_guard<std::mutex> lock(s_instancesMutex);
-	std::vector<std::pair<std::string, uint64_t>> bitrates(s_instances.size());
+	std::vector<std::pair<std::string, uint64_t>> bitrates;
+	bitrates.reserve(s_instances.size());
 
-	int i = 0;
 	for (const auto source : s_instances) {
 		const obs_source *obsSource = source->getSource();
-		const char *name = obs_source_get_name(obsSource);
-
-		bitrates[i] = std::make_pair(name, source->getBitrate());
-		i++;
+		const char *name = obsSource ? obs_source_get_name(obsSource) : nullptr;
+		bitrates.emplace_back(name ? name : "", source->getBitrate());
 	}
 
 	return bitrates;
 }
 
 PluginSource::PluginSource(obs_data_t *settings, obs_source_t *source) : m_source(source) {
+	obs_source_set_async_unbuffered(m_source, true);
+
 	for (const AVCodecID codecId : c_videoCodecs) {
-		m_decoderInfos.emplace(codecId, findDecoders(codecId));
+		m_decoderInfos.emplace(codecId, FFmpegCodecUtils::findDecoders(codecId));
 	}
 
 	for (const AVCodecID codecId : c_audioCodecs) {
-		m_decoderInfos.emplace(codecId, findDecoders(codecId));
+		m_decoderInfos.emplace(codecId, FFmpegCodecUtils::findDecoders(codecId));
 	}
 
 	(void)readSettings(settings, this);
@@ -169,8 +182,13 @@ PluginSource::PluginSource(obs_data_t *settings, obs_source_t *source) : m_sourc
 					}
 
 					PluginSource *const pluginSource = fromSource(obsSource);
-					if (pluginSource && !pluginSource->m_running && !s_shutdownPrepared.load()) {
-						pluginSource->startReceiver();
+					if (pluginSource) {
+						const std::lock_guard<std::recursive_mutex> lock(
+							pluginSource->m_lifetime->mutex);
+						if (pluginSource->m_lifetime->alive && !pluginSource->m_running &&
+						    !s_shutdownPrepared.load()) {
+							pluginSource->startReceiver();
+						}
 					}
 
 					obs_source_release(obsSource);
@@ -184,6 +202,12 @@ PluginSource::~PluginSource() {
 	{
 		std::lock_guard<std::mutex> lock(s_instancesMutex);
 		s_instances.erase(this);
+	}
+
+	{
+		std::lock_guard<std::recursive_mutex> lock(m_lifetime->mutex);
+		m_lifetime->alive = false;
+		m_destroying = true;
 	}
 
 	stopReceiver();
@@ -260,7 +284,7 @@ std::optional<PluginSource::StreamStats> PluginSource::statsForName(const std::s
 		StreamStats stats;
 		stats.bitrate = source->getBitrate();
 		stats.codec = source->videoCodec();
-		stats.width = static_cast<uint32_t>(packed >> 32);
+		stats.width = static_cast<uint32_t>(packed >> c_videoWidthShift);
 		stats.height = static_cast<uint32_t>(packed);
 		return stats;
 	}
@@ -269,11 +293,11 @@ std::optional<PluginSource::StreamStats> PluginSource::statsForName(const std::s
 }
 
 uint32_t PluginSource::width() const {
-	return m_width;
+	return static_cast<uint32_t>(m_videoSize.load() >> c_videoWidthShift);
 }
 
 uint32_t PluginSource::height() const {
-	return m_height;
+	return static_cast<uint32_t>(m_videoSize.load());
 }
 
 bool PluginSource::readSettings(obs_data_t *settings, PluginSource *source) {
@@ -319,6 +343,7 @@ bool PluginSource::readSettings(obs_data_t *settings, PluginSource *source) {
 
 	source->m_protocol = protocolOpt.value();
 	source->m_streamId = streamId;
+	source->m_forceSoftwareVideoDecoder = obs_data_get_bool(settings, "ForceSoftwareVideoDecoder");
 	const int64_t configuredLatency = obs_data_get_int(settings, "SrtLatency");
 	source->m_srtLatencyMs = configuredLatency > 0 ? std::clamp(static_cast<int>(configuredLatency),
 								    c_minSrtLatencyMs, c_maxSrtLatencyMs)
@@ -332,10 +357,7 @@ bool PluginSource::readSettings(obs_data_t *settings, PluginSource *source) {
 }
 
 std::string PluginSource::generateStreamId() {
-	const QUuid uuid = QUuid::createUuid();
-	const std::string uuidStr = obs_helpers::toStdString(uuid.toString());
-
-	return uuidStr.substr(1, uuidStr.size() - 2);
+	return obs_helpers::toStdString(QUuid::createUuid().toString(QUuid::WithoutBraces));
 }
 
 void PluginSource::deleteOnOwningThread(QObject *object) {
@@ -348,7 +370,10 @@ void PluginSource::deleteOnOwningThread(QObject *object) {
 		return;
 	}
 
-	QMetaObject::invokeMethod(object, [object]() { delete object; }, Qt::BlockingQueuedConnection);
+	// Never use BlockingQueuedConnection here: OBS calls OnDestroy() from
+	// tiny_tubular_task_thread while the Qt main thread is blocked inside
+	// obs_wait_for_destroy_queue() (e.g., during scene collection switch/import).
+	QMetaObject::invokeMethod(object, [object]() { delete object; }, Qt::QueuedConnection);
 }
 
 void PluginSource::copySettingToClipboard(const char *key) const {
@@ -377,7 +402,8 @@ bool PluginSource::onOpenConnectionSettingsClicked(obs_properties_t *, obs_prope
 
 bool PluginSource::onRetryConnectionClicked(obs_properties_t *, obs_property_t *, void *data) {
 	PluginSource *const source = static_cast<PluginSource *>(data);
-	if (!source->m_running && !s_shutdownPrepared.load()) {
+	const std::lock_guard<std::recursive_mutex> lock(source->m_lifetime->mutex);
+	if (source->m_lifetime->alive && !source->m_running && !s_shutdownPrepared.load()) {
 		source->startReceiver();
 	}
 
@@ -453,7 +479,7 @@ void PluginSource::attachAppQrCodes(const QString &larixLink, const QString &mob
 
 	if (!rowWidget) {
 		rowWidget = new AppQrRow(container);
-		const int insertAt = std::min(streamUrlRow + 2, layout->rowCount());
+		const int insertAt = std::min(streamUrlRow + c_qrRowOffsetAfterStreamUrl, layout->rowCount());
 		layout->insertRow(insertAt, rowWidget);
 	}
 
@@ -471,17 +497,35 @@ void PluginSource::scheduleAppQrCodes(const bool show) const {
 
 	const bool showCodes = show && m_protocol != StreamProtocol::Pull && connectionError.isEmpty() &&
 			       streamUrl.isValid() && !streamUrl.scheme().isEmpty() && !streamUrl.host().isEmpty();
-	const QString larix = larixLink();
-	const QString moblin = moblinLink();
-	const QString irlPro = irlProLink();
+	const QString larix = showCodes ? larixLink() : QString();
+	const QString moblin = showCodes ? moblinLink() : QString();
+	const QString irlPro = showCodes ? irlProLink() : QString();
 
 	QTimer::singleShot(0, QCoreApplication::instance(), [larix, moblin, irlPro, showCodes]() {
 		PluginSource::attachAppQrCodes(larix, moblin, irlPro, showCodes);
 	});
 }
 
+template<typename... Args> auto PluginSource::guarded(void (PluginSource::*method)(Args...)) {
+	return [this, lifetime = m_lifetime, generation = m_lifetime->generation, method](Args... args) {
+		const std::lock_guard<std::recursive_mutex> lock(lifetime->mutex);
+		if (lifetime->alive && lifetime->generation == generation) {
+			(this->*method)(args...);
+		}
+	};
+}
+
+template<typename Handler> void PluginSource::connectHandlerSignals(Handler *handler) {
+	QObject::connect(handler, &Handler::streamReady, handler, guarded(&PluginSource::onStreamReady));
+	QObject::connect(handler, &Handler::streamAvailable, handler, guarded(&PluginSource::onStreamAvailable));
+	QObject::connect(handler, &Handler::streamUnavailable, handler, guarded(&PluginSource::onStreamUnavailable));
+	QObject::connect(handler, &Handler::streamStopped, handler, guarded(&PluginSource::onStreamStopped));
+	QObject::connect(handler, &Handler::streamError, handler, guarded(&PluginSource::onStreamError));
+}
+
 void PluginSource::startReceiver() {
-	if (m_running) {
+	const std::lock_guard<std::recursive_mutex> lifetimeLock(m_lifetime->mutex);
+	if (!m_lifetime->alive || m_running) {
 		return;
 	}
 
@@ -497,6 +541,7 @@ void PluginSource::startReceiver() {
 		}
 
 		m_running = true;
+		const uint64_t generation = ++m_lifetime->generation;
 		obs_log(LOG_INFO, "Starting pull source '%s'", m_streamId.c_str());
 
 		QObject *const app = QCoreApplication::instance();
@@ -504,7 +549,7 @@ void PluginSource::startReceiver() {
 			obs_weak_source_t *const weakSource = obs_source_get_weak_source(m_source);
 			QMetaObject::invokeMethod(
 				app,
-				[weakSource]() {
+				[weakSource, generation]() {
 					obs_source_t *const obsSource = obs_weak_source_get_source(weakSource);
 					obs_weak_source_release(weakSource);
 
@@ -513,9 +558,15 @@ void PluginSource::startReceiver() {
 					}
 
 					PluginSource *const source = fromSource(obsSource);
-					if (source && source->m_running && source->m_protocol == StreamProtocol::Pull &&
-					    !source->m_streamHandler) {
-						source->startStreamHandler();
+					if (source) {
+						const std::lock_guard<std::recursive_mutex> lock(
+							source->m_lifetime->mutex);
+						if (source->m_lifetime->alive &&
+						    source->m_lifetime->generation == generation && source->m_running &&
+						    source->m_protocol == StreamProtocol::Pull &&
+						    !source->m_streamHandler) {
+							source->startStreamHandler();
+						}
 					}
 
 					obs_source_release(obsSource);
@@ -553,37 +604,35 @@ void PluginSource::startReceiver() {
 	}
 
 	m_running = true;
+	const uint64_t generation = ++m_lifetime->generation;
+	const std::shared_ptr<Lifetime> lifetime = m_lifetime;
 	ConnectionHandler *const handler = m_connectionHandler;
-	QObject::connect(handler, &ConnectionHandler::streamReady, handler,
-			 [this](const QString &streamId, const QString &url) { onStreamReady(streamId, url); });
-	QObject::connect(handler, &ConnectionHandler::streamAvailable, handler,
-			 [this](const QString &streamId) { onStreamAvailable(streamId); });
-	QObject::connect(handler, &ConnectionHandler::streamUnavailable, handler,
-			 [this](const QString &streamId) { onStreamUnavailable(streamId); });
-	QObject::connect(handler, &ConnectionHandler::streamStopped, handler,
-			 [this](const QString &streamId) { onStreamStopped(streamId); });
-	QObject::connect(handler, &ConnectionHandler::streamError, handler,
-			 [this](const QString &streamId, const QString &error) { onStreamError(streamId, error); });
+	connectHandlerSignals(handler);
+	const std::string streamIdCopy = m_streamId;
+	const StreamProtocol protocolCopy = m_protocol;
 	handler->moveToThread(QCoreApplication::instance()->thread());
 	QMetaObject::invokeMethod(
-		handler, [this, handler]() { handler->start(m_streamId, m_protocol); }, Qt::QueuedConnection);
+		handler,
+		[lifetime, handler, generation, streamIdCopy, protocolCopy]() {
+			bool shouldStart = false;
+			{
+				const std::lock_guard<std::recursive_mutex> lock(lifetime->mutex);
+				shouldStart = lifetime->alive && lifetime->generation == generation;
+			}
+			if (shouldStart) {
+				handler->start(streamIdCopy, protocolCopy);
+			}
+		},
+		Qt::QueuedConnection);
 }
 
 void PluginSource::startStreamHandler() {
+	const std::lock_guard<std::recursive_mutex> lifetimeLock(m_lifetime->mutex);
 	destroyStreamHandler();
+	++m_lifetime->generation;
 	m_streamHandler = new MediamtxStreamHandler();
-	QObject::connect(m_streamHandler, &StreamHandler::streamReady, m_streamHandler,
-			 [this](const QString &streamId, const QString &publishUrl) {
-				 onStreamReady(streamId, publishUrl);
-			 });
-	QObject::connect(m_streamHandler, &StreamHandler::streamAvailable, m_streamHandler,
-			 [this](const QString &streamId) { onStreamAvailable(streamId); });
-	QObject::connect(m_streamHandler, &StreamHandler::streamUnavailable, m_streamHandler,
-			 [this](const QString &streamId) { onStreamUnavailable(streamId); });
-	QObject::connect(m_streamHandler, &StreamHandler::streamStopped, m_streamHandler,
-			 [this](const QString &streamId) { onStreamStopped(streamId); });
-	QObject::connect(m_streamHandler, &StreamHandler::streamError, m_streamHandler,
-			 [this](const QString &streamId, const QString &error) { onStreamError(streamId, error); });
+	m_streamHandlerStreamId = m_streamId;
+	connectHandlerSignals(m_streamHandler);
 	m_streamHandler->start(m_streamId, m_protocol, m_streamUrl, 0);
 }
 
@@ -635,10 +684,14 @@ void PluginSource::onStreamError(const QString &streamId, const QString &error) 
 		}
 
 		setConnectionError(error);
+		const std::shared_ptr<Lifetime> lifetime = m_lifetime;
+		const uint64_t generation = m_lifetime->generation;
 		QMetaObject::invokeMethod(
 			handler,
-			[this, streamId] {
-				if (m_running && streamId == obs_helpers::fromStdString(m_streamId)) {
+			[this, lifetime, generation, streamId] {
+				const std::lock_guard<std::recursive_mutex> lock(lifetime->mutex);
+				if (lifetime->alive && lifetime->generation == generation && m_running &&
+				    streamId == obs_helpers::fromStdString(m_streamId)) {
 					stopReceiver();
 					obs_source_update_properties(m_source);
 				}
@@ -771,37 +824,42 @@ void PluginSource::startFrameReceiver() {
 
 	m_frameReceiver->connectReceiver(
 		[this](const obs_source_frame &frame) {
-			m_width = frame.width;
-			m_height = frame.height;
-			const uint64_t packed = (static_cast<uint64_t>(frame.width) << 32) | frame.height;
-			m_videoSize.store(packed, std::memory_order_relaxed);
+			const uint64_t packed = (static_cast<uint64_t>(frame.width) << c_videoWidthShift) |
+						frame.height;
+			if (m_videoSize.load() != packed) {
+				m_videoSize.store(packed, std::memory_order_relaxed);
+			}
 			obs_source_output_video(m_source, &frame);
 		},
-		[this](const obs_source_audio &audio) { obs_source_output_audio(m_source, &audio); });
+		[this](const obs_source_audio &audio) { obs_source_output_audio(m_source, &audio); },
+		m_forceSoftwareVideoDecoder);
 }
 
 void PluginSource::stopFrameReceiver() {
-	std::lock_guard<std::mutex> lock(m_frameReceiverMutex);
-	delete m_frameReceiver;
-	m_frameReceiver = nullptr;
+	SRT_FrameReceiver *receiver = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(m_frameReceiverMutex);
+		receiver = m_frameReceiver;
+		m_frameReceiver = nullptr;
+	}
+	delete receiver;
 }
 
 void PluginSource::destroyConnectionHandler() {
-	ConnectionHandler *const handler = m_connectionHandler;
-	m_connectionHandler = nullptr;
+	ConnectionHandler *const handler = std::exchange(m_connectionHandler, nullptr);
 	if (handler) {
 		deleteOnOwningThread(handler);
 	}
 }
 
 void PluginSource::destroyStreamHandler() {
-	StreamHandler *streamHandler = m_streamHandler;
-	m_streamHandler = nullptr;
+	StreamHandler *const streamHandler = std::exchange(m_streamHandler, nullptr);
 	if (!streamHandler) {
 		return;
 	}
+	const std::string streamId = m_streamHandlerStreamId.empty() ? m_streamId : m_streamHandlerStreamId;
+	m_streamHandlerStreamId.clear();
 
-	const std::string streamId = m_streamId;
 	if (streamHandler->thread() == QThread::currentThread()) {
 		streamHandler->stop(streamId);
 		delete streamHandler;
@@ -814,22 +872,28 @@ void PluginSource::destroyStreamHandler() {
 			streamHandler->stop(streamId);
 			delete streamHandler;
 		},
-		Qt::BlockingQueuedConnection);
+		Qt::QueuedConnection);
 }
 
 void PluginSource::stopReceiver() {
-	if (!m_running) {
-		return;
-	}
+	bool clearUrl = false;
+	{
+		const std::lock_guard<std::recursive_mutex> lock(m_lifetime->mutex);
+		if (!m_running) {
+			return;
+		}
 
-	m_running = false;
-	if (m_protocol != StreamProtocol::Pull) {
-		clearGeneratedStreamUrl();
+		m_running = false;
+		++m_lifetime->generation;
+		clearUrl = m_protocol != StreamProtocol::Pull && !m_destroying;
+		if (clearUrl) {
+			clearGeneratedStreamUrl();
+		}
+		destroyConnectionHandler();
+		destroyStreamHandler();
 	}
 
 	stopFrameReceiver();
-	destroyConnectionHandler();
-	destroyStreamHandler();
 }
 
 void PluginSource::prepareInstanceForShutdown() {
@@ -910,7 +974,9 @@ obs_properties_t *PluginSource::OnGetProperties(void *data) {
 	obs_property_list_add_string(protocolList, "Stream Pull", "Pull");
 
 	obs_properties_t *advanced = obs_properties_create();
-	obs_properties_add_int(advanced, "SrtLatency", "SRT Latency (ms)", c_minSrtLatencyMs, c_maxSrtLatencyMs, 50);
+	obs_properties_add_int(advanced, "SrtLatency", "SRT Latency (ms)", c_minSrtLatencyMs, c_maxSrtLatencyMs,
+			       c_srtLatencyStepMs);
+	obs_properties_add_bool(advanced, "ForceSoftwareVideoDecoder", "Force software video decoding");
 
 	obs_properties_t *videoCodecs = obs_properties_create();
 	for (const AVCodecID codecId : c_videoCodecs) {
@@ -956,42 +1022,62 @@ void PluginSource::OnGetDefaults(obs_data_t *settings) {
 	obs_data_set_default_string(settings, "StreamId", generateStreamId().c_str());
 	obs_data_set_default_string(settings, "StreamUrl", "");
 	obs_data_set_default_int(settings, "SrtLatency", c_defaultSrtLatencyMs);
+	obs_data_set_default_bool(settings, "ForceSoftwareVideoDecoder", false);
 }
 
 void PluginSource::OnUpdate(void *data, obs_data_t *settings) {
 	PluginSource *source = static_cast<PluginSource *>(data);
-	const StreamProtocol previousProtocol = source->m_protocol;
-	const std::string previousStreamId = source->m_streamId;
-	const std::string previousUrl = source->m_streamUrl;
-	const int previousSrtLatencyMs = source->m_srtLatencyMs;
-	const std::map<AVCodecID, const AVCodec *> previousCodecs = source->m_selectedCodecs;
+	bool shouldRestart = false;
+	std::string newUrl;
+	StreamProtocol newProtocol{};
 
-	if (!readSettings(settings, source)) {
-		obs_data_set_string(settings, "Protocol", magic_enum::enum_name(previousProtocol).data());
-		obs_data_set_string(settings, "StreamUrl", previousUrl.c_str());
-		return;
+	{
+		const std::lock_guard<std::recursive_mutex> lock(source->m_lifetime->mutex);
+		const StreamProtocol previousProtocol = source->m_protocol;
+		const std::string previousStreamId = source->m_streamId;
+		const std::string previousUrl = source->m_streamUrl;
+		const int previousSrtLatencyMs = source->m_srtLatencyMs;
+		const bool previousSoftwareOnly = source->m_forceSoftwareVideoDecoder;
+		const std::map<AVCodecID, const AVCodec *> previousCodecs = source->m_selectedCodecs;
+
+		if (!readSettings(settings, source)) {
+			obs_data_set_string(settings, "Protocol", magic_enum::enum_name(previousProtocol).data());
+			obs_data_set_string(settings, "StreamUrl", previousUrl.c_str());
+			return;
+		}
+
+		newUrl = source->m_protocol == StreamProtocol::Pull ? obs_data_get_string(settings, "StreamUrl") : "";
+
+		if (source->m_protocol == previousProtocol && source->m_streamId == previousStreamId &&
+		    source->m_selectedCodecs == previousCodecs &&
+		    source->m_forceSoftwareVideoDecoder == previousSoftwareOnly &&
+		    (source->m_protocol != StreamProtocol::Pull || newUrl == previousUrl)) {
+			if (source->m_srtLatencyMs != previousSrtLatencyMs) {
+				source->scheduleAppQrCodes(source->m_protocol != StreamProtocol::Pull);
+			}
+			return;
+		}
+
+		newProtocol = source->m_protocol;
+		shouldRestart = true;
 	}
 
-	const std::string newUrl =
-		source->m_protocol == StreamProtocol::Pull ? obs_data_get_string(settings, "StreamUrl") : "";
-
-	if (source->m_protocol == previousProtocol && source->m_streamId == previousStreamId &&
-	    source->m_selectedCodecs == previousCodecs &&
-	    (source->m_protocol != StreamProtocol::Pull || newUrl == previousUrl)) {
-		if (source->m_srtLatencyMs != previousSrtLatencyMs) {
-			source->scheduleAppQrCodes(source->m_protocol != StreamProtocol::Pull);
-		}
+	if (!shouldRestart) {
 		return;
 	}
 
 	source->stopReceiver();
-	source->m_streamUrl = newUrl;
 
-	obs_log(LOG_INFO, "Source protocol setting: '%s' (%d)", magic_enum::enum_name(source->m_protocol).data(),
-		static_cast<int>(source->m_protocol));
+	{
+		const std::lock_guard<std::recursive_mutex> lock(source->m_lifetime->mutex);
+		source->m_streamUrl = newUrl;
 
-	if (!s_shutdownPrepared.load()) {
-		source->startReceiver();
+		obs_log(LOG_INFO, "Source protocol setting: '%s' (%d)", magic_enum::enum_name(newProtocol).data(),
+			static_cast<int>(newProtocol));
+
+		if (!s_shutdownPrepared.load()) {
+			source->startReceiver();
+		}
 	}
 }
 

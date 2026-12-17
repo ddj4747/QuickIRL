@@ -32,6 +32,9 @@ extern const char *PLUGIN_NAME;
 extern const char *PLUGIN_DISPLAY_NAME;
 extern const char *PLUGIN_VERSION;
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
 void obs_log(int log_level, const char *format, ...);
 
 #ifdef __cplusplus

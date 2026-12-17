@@ -21,8 +21,6 @@ jobs:
       pluginName: ${{ steps.setup.outputs.pluginName }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - name: Check Event Data
         id: setup
         env:
@@ -62,8 +60,8 @@ jobs:
           done
           echo "commitHash=${GITHUB_SHA:0:9}" >> $GITHUB_OUTPUT
 
-          plugin_name="$(grep 'name' buildspec.json | sed -E -e 's/^.+"name":[^"]+"(.+)",?$/\1/g')"
-          plugin_display_name="$(grep 'displayName' buildspec.json | sed -E -e 's/^.+"displayName":[^"]+"(.+)",?$/\1/g' || echo "")"
+          plugin_name="$(jq -r '.name' buildspec.json)"
+          plugin_display_name="$(jq -r '.displayName // empty' buildspec.json)"
 
           if [[ "${plugin_display_name}" ]]; then
             echo "pluginName=${plugin_display_name}" >> $GITHUB_OUTPUT
@@ -80,9 +78,6 @@ jobs:
         shell: zsh --no-rcs --errexit --pipefail {0}
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-          fetch-depth: 0
 
       - name: Set Up Environment
         id: setup
@@ -94,16 +89,6 @@ jobs:
           sudo xcode-select --switch /Applications/Xcode_26.5.app/Contents/Developer
           print '::endgroup::'
 
-          print '::group::Clean Homebrew Environment'
-          local -a unwanted_formulas=()
-          local -a remove_formulas=()
-          for formula (${unwanted_formulas}) {
-            if [[ -d ${HOMEBREW_PREFIX}/Cellar/${formula} ]] remove_formulas+=(${formula})
-          }
-
-          if (( #remove_formulas )) brew uninstall --ignore-dependencies ${remove_formulas}
-          print '::endgroup::'
-
           local product_name
           local product_version
           read -r product_name product_version <<< \
@@ -113,11 +98,18 @@ jobs:
           print "pluginVersion=${product_version}" >> $GITHUB_OUTPUT
 
       - uses: actions/cache/restore@v6
+        id: deps-cache
+        with:
+          path: ${{ github.workspace }}/.deps
+          key: deps-v1-${{ runner.os }}-macos-26-universal-${{ hashFiles('buildspec.json', 'relay/download_dependencies.py') }}
+
+      - uses: actions/cache/restore@v6
         id: ccache-cache
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ${{ runner.os }}-ccache-${{ needs.check-event.outputs.config }}
+          key: ${{ runner.os }}-ccache-${{ needs.check-event.outputs.config }}-${{ github.sha }}
           restore-keys: |
+            ${{ runner.os }}-ccache-${{ needs.check-event.outputs.config }}-
             ${{ runner.os }}-ccache-
 
       - name: Set Up Codesigning
@@ -141,6 +133,7 @@ jobs:
           config: ${{ needs.check-event.outputs.config }}
           codesign: ${{ fromJSON(needs.check-event.outputs.codesign) }}
           codesignIdent: ${{ steps.codesign.outputs.codesignIdent }}
+          codesignTeam: ${{ steps.codesign.outputs.codesignTeam }}
 
       - name: Package Plugin
         uses: ./.github/actions/package-plugin
@@ -169,11 +162,22 @@ jobs:
           name: ${{ steps.setup.outputs.pluginName }}-${{ steps.setup.outputs.pluginVersion }}-macos-universal-${{ needs.check-event.outputs.commitHash }}-dSYMs
           path: ${{ github.workspace }}/release/${{ steps.setup.outputs.pluginName }}-${{ steps.setup.outputs.pluginVersion }}-macos-universal-dSYMs.*
 
+      - name: Prune Transient .deps Archives
+        if: github.event_name != 'pull_request' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf ${{ github.workspace }}/.deps/*.tar.gz ${{ github.workspace }}/.deps/*.tar.xz ${{ github.workspace }}/.deps/obs-studio-*
+
       - uses: actions/cache/save@v6
-        if: github.event_name != 'pull_request' && steps.ccache-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.deps-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ github.workspace }}/.deps
+          key: deps-v1-${{ runner.os }}-macos-26-universal-${{ hashFiles('buildspec.json', 'relay/download_dependencies.py') }}
+
+      - uses: actions/cache/save@v6
+        if: github.event_name != 'pull_request'
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ${{ runner.os }}-ccache-${{ needs.check-event.outputs.config }}
+          key: ${{ runner.os }}-ccache-${{ needs.check-event.outputs.config }}-${{ github.sha }}
 
   ubuntu-build:
     name: Build for Ubuntu
@@ -187,9 +191,6 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-          fetch-depth: 0
 
       - name: Set Up Environment
         id: setup
@@ -207,15 +208,30 @@ jobs:
         id: ccache-cache
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ${{ runner.os }}-${{ matrix.os }}-ccache-x86_64-${{ needs.check-event.outputs.config }}
+          key: ${{ runner.os }}-${{ matrix.os }}-ccache-x86_64-${{ needs.check-event.outputs.config }}-${{ github.sha }}
           restore-keys: |
+            ${{ runner.os }}-${{ matrix.os }}-ccache-x86_64-${{ needs.check-event.outputs.config }}-
             ${{ runner.os }}-${{ matrix.os }}-ccache-x86_64-
+
+      # obs-studio comes from Launchpad (ppa:obsproject/obs-studio), which is unreliable. Keep the .deb so
+      # later runs never contact it. Bump the version suffix to pick up a newer OBS release.
+      - uses: actions/cache/restore@v6
+        id: obs-ppa-cache
+        with:
+          path: ${{ github.workspace }}/.deps/obs-ppa
+          key: obs-ppa-${{ matrix.os }}-v1
 
       - name: Build Plugin
         uses: ./.github/actions/build-plugin
         with:
           target: x86_64
           config: ${{ needs.check-event.outputs.config }}
+
+      - uses: actions/cache/save@v6
+        if: always() && steps.obs-ppa-cache.outputs.cache-hit != 'true' && hashFiles('.deps/obs-ppa/*.deb') != ''
+        with:
+          path: ${{ github.workspace }}/.deps/obs-ppa
+          key: obs-ppa-${{ matrix.os }}-v1
 
       - name: Package Plugin
         uses: ./.github/actions/package-plugin
@@ -234,7 +250,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.setup.outputs.pluginName }}-${{ steps.setup.outputs.pluginVersion }}-${{ matrix.os }}-x86_64-${{ needs.check-event.outputs.commitHash }}
-          path: ${{ github.workspace }}/release/${{ steps.setup.outputs.pluginName }}-${{ steps.setup.outputs.pluginVersion }}-x86_64*.*
+          path: |
+            ${{ github.workspace }}/release/${{ steps.setup.outputs.pluginName }}-${{ steps.setup.outputs.pluginVersion }}-x86_64*.*
+            !${{ github.workspace }}/release/${{ steps.setup.outputs.pluginName }}-${{ steps.setup.outputs.pluginVersion }}-x86_64*-dbgsym.ddeb
 
       - name: Upload debug symbol artifacts
         uses: actions/upload-artifact@v7
@@ -244,10 +262,10 @@ jobs:
           path: ${{ github.workspace }}/release/${{ steps.setup.outputs.pluginName }}-${{ steps.setup.outputs.pluginVersion }}-x86_64*-dbgsym.ddeb
 
       - uses: actions/cache/save@v6
-        if: github.event_name != 'pull_request' && steps.ccache-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request'
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ${{ runner.os }}-${{ matrix.os }}-ccache-x86_64-${{ needs.check-event.outputs.config }}
+          key: ${{ runner.os }}-${{ matrix.os }}-ccache-x86_64-${{ needs.check-event.outputs.config }}-${{ github.sha }}
 
   windows-build:
     name: Build for Windows
@@ -258,9 +276,6 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-          fetch-depth: 0
 
       - name: Set Up Environment
         id: setup
@@ -276,6 +291,12 @@ jobs:
 
           "pluginName=${ProductName}" >> $env:GITHUB_OUTPUT
           "pluginVersion=${ProductVersion}" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/cache/restore@v6
+        id: deps-cache
+        with:
+          path: ${{ github.workspace }}/.deps
+          key: deps-v1-${{ runner.os }}-windows-2022-x64-${{ hashFiles('buildspec.json', 'relay/download_dependencies.py') }}
 
       - name: Build Plugin
         uses: ./.github/actions/build-plugin
@@ -295,3 +316,17 @@ jobs:
         with:
           name: ${{ steps.setup.outputs.pluginName }}-${{ steps.setup.outputs.pluginVersion }}-windows-x64-${{ needs.check-event.outputs.commitHash }}
           path: ${{ github.workspace }}/release/${{ steps.setup.outputs.pluginName }}-${{ steps.setup.outputs.pluginVersion }}-windows-x64*.*
+
+      - name: Prune Transient .deps Archives
+        if: github.event_name != 'pull_request' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          Remove-Item -Force -Recurse -ErrorAction SilentlyContinue `
+            "${{ github.workspace }}/.deps/*.zip", `
+            "${{ github.workspace }}/.deps/*.tar.gz", `
+            "${{ github.workspace }}/.deps/obs-studio-*"
+
+      - uses: actions/cache/save@v6
+        if: github.event_name != 'pull_request' && steps.deps-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ github.workspace }}/.deps
+          key: deps-v1-${{ runner.os }}-windows-2022-x64-${{ hashFiles('buildspec.json', 'relay/download_dependencies.py') }}

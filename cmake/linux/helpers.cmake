@@ -85,6 +85,7 @@ endfunction()
 
 # Helper function to add a specific resource to a bundle
 function(target_add_resource target resource)
+  cmake_parse_arguments(_TAR "EXECUTABLE" "" "" ${ARGN})
   message(DEBUG "Add resource '${resource}' to target ${target}...")
 
   set(_rel_dir "")
@@ -104,7 +105,11 @@ function(target_add_resource target resource)
     set(_rundir_dest "${CMAKE_CURRENT_BINARY_DIR}/rundir/$<CONFIG>/${target}")
   endif()
 
-  install(FILES "${resource}" DESTINATION "${_install_dest}")
+  if(_TAR_EXECUTABLE)
+    install(PROGRAMS "${resource}" DESTINATION "${_install_dest}")
+  else()
+    install(FILES "${resource}" DESTINATION "${_install_dest}")
+  endif()
 
   add_custom_command(
     TARGET ${target}

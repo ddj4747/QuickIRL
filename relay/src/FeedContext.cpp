@@ -8,6 +8,7 @@ FeedContext::FeedContext(std::string streamKey, const StreamProtocol protocol, s
 			 MediamtxManager *mediaManager, GoIRL_Process *goIrl, QObject *parent)
 	: QObject(parent),
 	  m_streamKey(std::move(streamKey)),
+	  m_streamKeyQ(QString::fromStdString(m_streamKey)),
 	  m_protocol(protocol),
 	  m_address(std::move(address)),
 	  m_mediaManager(mediaManager),
@@ -39,12 +40,24 @@ FeedContext::FeedContext(std::string streamKey, const StreamProtocol protocol, s
 		});
 		connect(m_mediaManager, &MediamtxManager::inputError, this,
 			[this](const QString &name, const QString &message) {
-				if (matches(name) && m_state != State::Stopped && m_state != State::Failed) {
+				if (!matches(name)) {
+					return;
+				}
+
+				if (m_state == State::Stopping) {
+					m_state = State::Stopped;
+					m_link.clear();
+					emit stopped();
+				} else if (m_state != State::Stopped && m_state != State::Failed) {
 					fail(message);
 				}
 			});
 		connect(m_mediaManager, &MediamtxManager::serverError, this, [this](MediamtxManager::ServerError) {
-			if (m_state != State::Stopped && m_state != State::Failed) {
+			if (m_state == State::Stopping) {
+				m_state = State::Stopped;
+				m_link.clear();
+				emit stopped();
+			} else if (m_state != State::Stopped && m_state != State::Failed) {
 				fail(QStringLiteral("MediaMTX server failed"));
 			}
 		});
@@ -71,11 +84,24 @@ FeedContext::FeedContext(std::string streamKey, const StreamProtocol protocol, s
 
 	if (m_goIrl && m_protocol == StreamProtocol::SRTLA) {
 		connect(m_goIrl, &GoIRL_Process::serverStarted, this, [this] {
+			if (m_state == State::Stopping) {
+				m_goIrl->stopServer();
+				return;
+			}
+
 			if (m_state == State::Starting) {
-				m_link = m_mediaManager->publishLink(m_streamKey, m_protocol, m_address);
+				if (m_mediaManager) {
+					m_link = m_mediaManager->publishLink(m_streamKey, m_protocol, m_address);
+				} else {
+					m_link = QString::fromStdString(m_goIrl->getStreamUrl(m_address));
+				}
 				m_state = State::Running;
 				emit started(m_link);
-				emit available();
+			}
+		});
+		connect(m_goIrl, &GoIRL_Process::publisherChanged, this, [this](const bool connected) {
+			if (m_state == State::Running) {
+				emit connected ? available() : unavailable();
 			}
 		});
 		connect(m_goIrl, &GoIRL_Process::serverStopped, this, [this] {
@@ -86,7 +112,11 @@ FeedContext::FeedContext(std::string streamKey, const StreamProtocol protocol, s
 			}
 		});
 		connect(m_goIrl, &GoIRL_Process::serverError, this, [this](GoIRL_Process::ServerError) {
-			if (m_state != State::Stopped && m_state != State::Failed) {
+			if (m_state == State::Stopping) {
+				m_state = State::Stopped;
+				m_link.clear();
+				emit stopped();
+			} else if (m_state != State::Stopped && m_state != State::Failed) {
 				fail(QStringLiteral("go-irl server failed"));
 			}
 		});
@@ -119,7 +149,7 @@ void FeedContext::start() {
 		return;
 	}
 
-	if (QString::fromStdString(m_streamKey).trimmed().isEmpty()) {
+	if (m_streamKeyQ.trimmed().isEmpty()) {
 		fail(QStringLiteral("Stream key is empty"));
 		return;
 	}
@@ -173,6 +203,12 @@ void FeedContext::stop() {
 	m_state = State::Stopping;
 
 	if (m_protocol == StreamProtocol::SRTLA && m_goIrl) {
+		if (!m_goIrl->running()) {
+			m_state = State::Stopped;
+			m_link.clear();
+			emit stopped();
+			return;
+		}
 		m_goIrl->stopServer();
 	} else if (m_protocol != StreamProtocol::SRTLA && m_mediaManager) {
 		if (previousState == State::Starting && m_mediaManager->ready()) {
@@ -198,5 +234,5 @@ void FeedContext::fail(const QString &message) {
 }
 
 bool FeedContext::matches(const QString &name) const {
-	return name == QString::fromStdString(m_streamKey);
+	return name == m_streamKeyQ;
 }

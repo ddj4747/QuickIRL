@@ -40,7 +40,7 @@ build() {
   local buildspec_file=${project_root}/buildspec.json
 
   fpath=("${SCRIPT_HOME}/utils.zsh" ${fpath})
-  autoload -Uz log_group log_info log_error log_output set_loglevel check_ubuntu setup_ccache
+  autoload -Uz log_group log_info log_error log_output set_loglevel check_ubuntu
 
   if [[ ! -r ${buildspec_file} ]] {
     log_error \
@@ -183,7 +183,7 @@ ${_usage_host:-}"
     local -a cmake_install_args=(--install)
 
     case ${_loglevel} {
-      0) cmake_args+=(-Wno_deprecated -Wno-dev --log-level=ERROR) ;;
+      0) cmake_args+=(-Wno-deprecated -Wno-dev --log-level=ERROR) ;;
       1) ;;
       2) cmake_build_args+=(--verbose) ;;
       *) cmake_args+=(--debug-output) ;;
@@ -203,7 +203,12 @@ ${_usage_host:-}"
         local cmake_version
         read -r _ _ cmake_version <<< "$(cmake --version)"
 
-        cmake_build_args+=(--preset ${_preset}-${target##*-} --config ${config})
+        typeset -gx CCACHE_NOHASHDIR=true
+        typeset -gx CCACHE_SLOPPINESS="pch_defines,time_macros,include_file_ctime,include_file_mtime"
+        typeset -gx CCACHE_COMPRESS=true
+        typeset -gx CCACHE_MAXSIZE=500M
+
+        cmake_build_args+=(--preset ${_preset}-${target##*-} --config ${config} --target ${product_name})
         if [[ ${generator} == 'Unix Makefiles' ]] {
           cmake_build_args+=(--parallel $(( $(nproc) + 1 )))
         } else {

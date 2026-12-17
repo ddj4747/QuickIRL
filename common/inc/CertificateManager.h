@@ -19,6 +19,8 @@ class CertificateManager final {
 public:
 	CertificateManager() = delete;
 
+	static bool ensureValidCertificate(const std::filesystem::path &privateKeyPath,
+					   const std::filesystem::path &certificatePath);
 	static bool generateCertificate(const std::filesystem::path &privateKeyPath,
 					const std::filesystem::path &certificatePath);
 	NO_DISCARD static bool isCertificateValid(const std::filesystem::path &certificatePath);
@@ -30,9 +32,17 @@ public:
 private:
 	static std::mutex s_mutex;
 
+	static constexpr long CERTIFICATE_CLOCK_SKEW_SECONDS = 300L;
 	static constexpr long CERTIFICATE_LIFETIME_SECONDS = 60L * 60 * 24 * 30;
 	static constexpr time_t CERTIFICATE_MINIMAL_TIME_LEFT_SECONDS = 60 * 10;
 	static constexpr int SERIAL_NUMBER_BITS = 64;
+	static constexpr size_t OPENSSL_ERROR_BUFFER_SIZE = 256;
+	static constexpr int HEX_BYTE_WIDTH = 2;
+	static constexpr size_t TEMP_SUFFIX_RANDOM_BYTES = 16;
+#ifndef _WIN32
+	static constexpr unsigned int PRIVATE_KEY_FILE_MODE = 0600;
+	static constexpr unsigned int CERTIFICATE_FILE_MODE = 0644;
+#endif
 
 	using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
 	using X509Ptr = std::unique_ptr<X509, decltype(&X509_free)>;
@@ -42,10 +52,15 @@ private:
 
 	static std::string openSSLError();
 	static std::string displayPath(const std::filesystem::path &path);
+	static bool readFileBytes(const std::filesystem::path &path, std::string &out);
 	static bool writeBioToFile(BIO *bio, const std::filesystem::path &path, bool privateKey = false);
 	static X509Ptr readCertificate(const std::filesystem::path &path);
+	static EvpPkeyPtr readPrivateKey(const std::filesystem::path &path);
+	static bool isCertificateTimeValid(const X509 *certificate);
+	static bool generateCertificateLocked(const std::filesystem::path &privateKeyPath,
+					      const std::filesystem::path &certificatePath);
 	static bool setRandomSerialNumber(X509 *certificate);
 	static bool setSubjectAndIssuer(X509 *certificate);
-	static bool addCaBasicConstraints(X509 *certificate);
+	static bool addExtensions(X509 *certificate);
 	static std::string toHex(const unsigned char *data, unsigned int length);
 };

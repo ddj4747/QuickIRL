@@ -19,6 +19,7 @@ public:
 					 int min = 0, int max = INT_MAX);
 	~PartitionSettingsWidget() override;
 
+	void setIndex(int index);
 	void updateValue(int max) const;
 	void setHighlighted(bool highlighted);
 	void setSelectedScene(const QString &sceneName);
@@ -36,6 +37,26 @@ protected:
 	void paintEvent(QPaintEvent *event) override;
 
 private:
+	static constexpr int c_headerIconBoxSize = 16;
+	static constexpr int c_iconSize = 14;
+	static constexpr int c_actionButtonSize = 24;
+	static constexpr int c_mutedTextAlpha = 160;
+	static constexpr int c_headerSpacing = 6;
+	static constexpr int c_controlsSpacing = 8;
+	static constexpr int c_smallSpacing = 4;
+	static constexpr int c_mainMarginLeft = 12;
+	static constexpr int c_mainMarginTop = 8;
+	static constexpr int c_mainMarginRight = 10;
+	static constexpr int c_mainMarginBottom = 10;
+	static constexpr int c_bitrateSpinStep = 100;
+	static constexpr int c_bitrateSpinMinWidth = 110;
+	static constexpr int c_sceneBoxMinWidth = 140;
+	static constexpr int c_minSplittableRange = 2;
+	static constexpr qreal c_cardInset = 1.0;
+	static constexpr qreal c_cardBorderRadius = 4.0;
+	static constexpr qreal c_accentStripWidth = 3.0;
+	static constexpr qreal c_highlightPenWidth = 1.5;
+
 	static void onFrontendEvent(obs_frontend_event event, void *data);
 
 	void onValueChanged() const;

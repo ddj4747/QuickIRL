@@ -35,6 +35,13 @@ private slots:
 	void onEnabledChanged();
 
 private:
+	static constexpr int c_minWindowWidth = 700;
+	static constexpr int c_minWindowHeight = 600;
+	static constexpr int c_layoutMargin = 12;
+	static constexpr int c_layoutSpacing = 12;
+	static constexpr int c_keyRowSpacing = 8;
+	static constexpr int c_minQrSize = 240;
+
 	void loadSettings();
 	void saveSettings() const;
 	void applyAccessKey() const;
@@ -52,5 +59,6 @@ private:
 	QLabel *m_qrLabel;
 	QPixmap m_qrCode;
 	QString m_accessKey;
+	QString m_lastQrUrl;
 	bool m_updatingImagePreview{false};
 };

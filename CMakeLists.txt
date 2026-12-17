@@ -14,13 +14,17 @@ include(compilerconfig)
 include(defaults)
 include(helpers)
 
+option(BUILD_RELAY "Build the standalone obs-relay server" ON)
+
 list(APPEND CMAKE_PREFIX_PATH "$ENV{QT_DIR}/lib/cmake")
 
 find_package(libobs REQUIRED)
 find_package(obs-frontend-api REQUIRED)
-find_package(Qt6 COMPONENTS Widgets Core Network)
-find_package(spdlog REQUIRED)
-find_package(yaml-cpp REQUIRED)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Core Network)
+if(BUILD_RELAY)
+  find_package(spdlog REQUIRED)
+  find_package(yaml-cpp REQUIRED)
+endif()
 find_package(magic_enum REQUIRED)
 find_package(miniupnpc REQUIRED)
 find_package(httplib REQUIRED)
@@ -48,7 +52,9 @@ if(OS_WINDOWS)
 endif()
 
 add_subdirectory(common)
-add_subdirectory(relay)
+if(BUILD_RELAY)
+  add_subdirectory(relay)
+endif()
 add_subdirectory(plugin/backend)
 add_subdirectory(plugin/common)
 add_subdirectory(plugin/frontend)
@@ -94,16 +100,15 @@ if(DEFINED USER_PLUGIN_OBS_LOCATION)
     )
   elseif(APPLE)
     set(OBS_PROGRAM_PATH "${USER_PLUGIN_OBS_LOCATION}/OBS.app/Contents/MacOS/OBS")
-    set(OBS_PLUGIN_DEST "$ENV{HOME}/Library/Application Support/obs-studio/plugins/${CMAKE_PROJECT_NAME}/bin")
-    set(OBS_PLUGIN_DATA_DEST "$ENV{HOME}/Library/Application Support/obs-studio/plugins/${CMAKE_PROJECT_NAME}/data")
+    set(OBS_PLUGIN_DEST "$ENV{HOME}/Library/Application Support/obs-studio/plugins")
 
     add_custom_target(
       run
       COMMAND ${CMAKE_COMMAND} -E make_directory "${OBS_PLUGIN_DEST}"
-      COMMAND ${CMAKE_COMMAND} -E make_directory "${OBS_PLUGIN_DATA_DEST}"
-      COMMAND ${CMAKE_COMMAND} -E remove -f "${OBS_PLUGIN_DEST}/$<TARGET_FILE_NAME:${CMAKE_PROJECT_NAME}>"
-      COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${CMAKE_PROJECT_NAME}>" "${OBS_PLUGIN_DEST}/"
-      COMMAND ${CMAKE_COMMAND} -E copy_directory "${PLUGIN_RUNDIR_DATA}" "${OBS_PLUGIN_DATA_DEST}"
+      COMMAND ${CMAKE_COMMAND} -E rm -rf "${OBS_PLUGIN_DEST}/$<TARGET_BUNDLE_DIR_NAME:${CMAKE_PROJECT_NAME}>"
+      COMMAND
+        ${CMAKE_COMMAND} -E copy_directory "$<TARGET_BUNDLE_DIR:${CMAKE_PROJECT_NAME}>"
+        "${OBS_PLUGIN_DEST}/$<TARGET_BUNDLE_DIR_NAME:${CMAKE_PROJECT_NAME}>"
       COMMAND "${OBS_PROGRAM_PATH}"
       COMMENT "Deploying plugin and launching OBS..."
       DEPENDS ${CMAKE_PROJECT_NAME}

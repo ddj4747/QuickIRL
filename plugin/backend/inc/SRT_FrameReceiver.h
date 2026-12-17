@@ -3,11 +3,13 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <obs-module.h>
@@ -89,8 +91,10 @@ struct ConvertedAudio {
 };
 
 struct ScaledBuffer {
-	uint8_t *data[4] = {nullptr, nullptr, nullptr, nullptr};
-	int lineSize[4] = {0, 0, 0, 0};
+	static constexpr int c_planeCount = 4;
+
+	uint8_t *data[c_planeCount] = {nullptr, nullptr, nullptr, nullptr};
+	int lineSize[c_planeCount] = {0, 0, 0, 0};
 	int width = 0;
 	int height = 0;
 	AVPixelFormat srcFormat = AV_PIX_FMT_NONE;
@@ -121,8 +125,9 @@ public:
 				   std::string host = "127.0.0.1", Transport transport = Transport::SRT);
 	~SRT_FrameReceiver();
 
-	void connectReceiver(std::function<void(obs_source_frame)> &&frameCallback,
-			     std::function<void(obs_source_audio)> &&audioCallback);
+	void connectReceiver(std::function<void(const obs_source_frame &)> &&frameCallback,
+			     std::function<void(const obs_source_audio &)> &&audioCallback,
+			     bool forceSoftwareVideoDecoder = false);
 	void disconnectReceiver();
 
 	NO_DISCARD bool active();
@@ -142,7 +147,29 @@ private:
 		}
 	};
 
-	void startReceiver();
+	enum class HwTransferMode : uint8_t { Probe, DirectMap, CopyTransfer };
+
+	enum class WorkerStage : uint8_t {
+		Starting,
+		OpeningStream,
+		ReadingPacket,
+		SendingVideoPacket,
+		RetryingVideoPacket,
+		ReceivingVideoFrame,
+		RecoveringVideoDecoder,
+		SwitchingToSoftwareDecoding,
+		TransferringVideoFrame,
+		OutputtingVideoToObs,
+		DecodingAudio,
+		RetryingAudioPacket,
+		ReceivingAudioFrame,
+		OutputtingAudioToObs,
+		ClosingStream,
+		ReleasingHardwareDevices,
+	};
+
+	static const char *workerStageName(WorkerStage stage);
+
 	void stopReceiver();
 	void closeStream();
 
@@ -153,15 +180,15 @@ private:
 	bool openAudioDecoder(const AVCodecParameters *parameters);
 	bool configureHardwareDecoder(AVCodecContext *codecContext, const AVCodec *codec);
 	static AVPixelFormat selectHardwareFormat(AVCodecContext *codecContext, const AVPixelFormat *formats);
-	bool transferHardwareFrame(AVFrame *input, AVFrame *&output);
+	bool transferHardwareFrame(AVFrame *input, AVFrame *&output, bool &unmapAfterUse);
 	void drainVideoFrames(AVFrame *frame, bool &videoDecodedSinceOpen, int packetSize,
-			      bool &reconnectWithSoftwareDecoder, int &receiveErrors);
+			      bool &reconnectWithSoftwareDecoder, int &receiveErrors, int &lastReceiveError);
 	void drainAudioFrames(AVFrame *frame);
 	bool recoverVideoDecoder(int lastError, bool &reconnectWithSoftwareDecoder);
 	std::optional<uint64_t> computePresentationTimestamp(const AVFrame *frame, int streamIdx, bool isVideo);
 	void logRateLimitedDecodeError(const char *action, int errorCode, uint64_t &lastLogNs);
-	void flushVideoDecoder();
-	void flushAudioDecoder();
+	void flushVideoDecoder(AVFrame *frame, const std::stop_token &token);
+	void flushAudioDecoder(AVFrame *frame, const std::stop_token &token);
 	void submitFrame(AVFrame *frame);
 	void submitAudio(AVFrame *frame);
 	static bool geometryAllowed(int width, int height);
@@ -173,7 +200,6 @@ private:
 
 	static int ffmpegInterruptCallback(void *opaque);
 	static void logFfmpegError(int level, const char *action, int errorCode);
-	static void ffmpegLog(void *ptr, int level, const char *fmt, va_list vl);
 	static video_format ffmpegToObsFormat(AVPixelFormat format);
 	static audio_format ffmpegToObsAudioFormat(AVSampleFormat format);
 	static speaker_layout ffmpegToObsSpeakers(int channels);
@@ -187,9 +213,37 @@ private:
 	static constexpr int c_maxWidth = 4096;
 	static constexpr int c_maxHeight = 4096;
 	static constexpr int64_t c_maxPixels = 3840LL * 2160;
+	static constexpr int c_mingwEtimedout = -138;
+	static constexpr int c_frameBufferAlignment = 32;
+	static constexpr int c_yuv420PlaneCount = 3;
+	static constexpr uint64_t c_bitsPerByte = 8ULL;
+	static constexpr uint64_t c_nsPerSecond = 1'000'000'000ULL;
+	static constexpr int c_nsPerSecondInt = 1'000'000'000;
+	static constexpr uint64_t c_defaultVideoFrameNs = 33'333'333ULL;
+	static constexpr uint64_t c_bitrateSteadyWindowNs = 500'000'000ULL;
+	static constexpr uint64_t c_bitrateInitialWindowNs = 100'000'000ULL;
+	static constexpr uint64_t c_errorLogIntervalNs = 2'000'000'000ULL;
+	static constexpr uint64_t c_catchUpLogIntervalNs = 5'000'000'000ULL;
+	static constexpr int c_maxConsecutiveVideoErrors = 3;
+	static constexpr int c_maxVideoFlushesBeforeReopen = 2;
+	static constexpr int c_maxVideoReopensBeforeFallback = 2;
+	static constexpr int64_t c_maxClockDriftNs = 1'500'000'000LL;
+	static constexpr uint64_t c_audioLeadNs = 45'000'000ULL;
+	static constexpr int64_t c_lagToleranceNs = 20'000'000LL;
+	static constexpr int64_t c_maxBurstAheadNs = 140'000'000LL;
+	static constexpr uint64_t c_minVideoStepNs = 5'000'000ULL;
+	static constexpr uint64_t c_maxVideoStepNs = 80'000'000ULL;
+	static constexpr uint64_t c_obsResetJumpNs = 2'100'000'000ULL;
+	static constexpr uint64_t c_backwardsResetNs = 500'000'000ULL;
+	static constexpr int64_t c_rtspFallbackAnalyzeDurationUs = 500'000;
+	static constexpr const char *c_rtspTimeoutUs = "20000000";
+	static constexpr const char *c_srtLoopbackLatencyUs = "20000";
+	static constexpr const char *c_srtRemoteLatencyUs = "250000";
+	static constexpr const char *c_srtConnectTimeoutMs = "5000";
+	static constexpr const char *c_srtProbeSizeBytes = "8388608";
 
-	std::function<void(obs_source_frame)> m_frameCallback;
-	std::function<void(obs_source_audio)> m_audioCallback;
+	std::function<void(const obs_source_frame &)> m_frameCallback;
+	std::function<void(const obs_source_audio &)> m_audioCallback;
 
 	std::string m_streamID;
 	std::string m_host;
@@ -197,10 +251,12 @@ private:
 	Transport m_transport{Transport::SRT};
 
 	std::mutex m_mutex;
-	std::mutex m_callbackMutex;
+	std::mutex m_retryMutex;
+	std::condition_variable_any m_retryCv;
 
 	std::atomic<bool> m_active{false};
 	std::atomic<bool> m_interruptStop{false};
+	std::atomic<WorkerStage> m_workerStage{WorkerStage::Starting};
 	std::jthread m_frameReceiverThread{};
 	uint16_t m_port{0};
 
@@ -210,16 +266,23 @@ private:
 	AVFramePtr m_cpuTransferFrame;
 	AVBufferRef *m_hwDeviceContext = nullptr;
 	std::map<AVHWDeviceType, AVBufferRef *> m_hwDeviceCache;
+	std::set<AVHWDeviceType> m_failedHwDeviceTypes;
 	AVPixelFormat m_hardwarePixelFormat = AV_PIX_FMT_NONE;
+	HwTransferMode m_hwTransferMode{HwTransferMode::Probe};
+	AVPixelFormat m_hwTransferSwFormat = AV_PIX_FMT_NONE;
+	int m_hwTransferWidth = 0;
+	int m_hwTransferHeight = 0;
 	bool m_usingHardwareDecoder = false;
 	bool m_loggedHardwareFrameTransfer = false;
 	bool m_forceSoftwareVideoDecoder = false;
 	bool m_audioDecoderFailed = false;
+	unsigned int m_discoveredStreamCount = 0;
 	SwsContextPtr m_swsContext;
 	ScaledBuffer m_scaledBuffer;
 	SwrContextPtr m_swrContext;
 	ConvertedAudio m_convertedAudio;
 	AVSampleFormat m_swrSrcFormat = AV_SAMPLE_FMT_NONE;
+	AVChannelLayout m_swrSrcLayout{};
 
 	int m_swrSrcRate = 0;
 	int m_swrSrcChannels = 0;
@@ -232,7 +295,7 @@ private:
 	uint64_t m_lastVideoObsTs = 0;
 	uint64_t m_lastAudioObsTs = 0;
 	int64_t m_lastVideoPtsNs = AV_NOPTS_VALUE;
-	uint64_t m_estimatedVideoFrameNs = 33333333ULL;
+	uint64_t m_estimatedVideoFrameNs = c_defaultVideoFrameNs;
 
 	int m_consecutiveVideoErrors = 0;
 	int m_videoFlushesSinceFrame = 0;

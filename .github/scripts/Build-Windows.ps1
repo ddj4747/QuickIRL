@@ -47,6 +47,9 @@ function Build {
     Push-Location -Stack BuildTemp
     Ensure-Location $ProjectRoot
 
+    $BuildSpec = Get-Content -Path buildspec.json -Raw | ConvertFrom-Json
+    $ProductName = $BuildSpec.name
+
     $CmakeArgs = @('--preset', "windows-ci-${Target}")
     $CmakeBuildArgs = @('--build')
     $CmakeInstallArgs = @()
@@ -58,8 +61,9 @@ function Build {
     }
 
     $CmakeBuildArgs += @(
-        '--preset', "windows-${Target}"
+        '--preset', "windows-ci-${Target}"
         '--config', $Configuration
+        '--target', $ProductName
         '--parallel'
         '--', '/consoleLoggerParameters:Summary', '/noLogo'
     )

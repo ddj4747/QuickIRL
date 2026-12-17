@@ -22,9 +22,11 @@ import urllib.request
 
 
 def unused_port():
-    with socket.socket() as listener:
+    with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as udp:
         listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
+        port = listener.getsockname()[1]
+        udp.bind(("127.0.0.1", port))
+        return port
 
 
 class WebSocket:
@@ -96,52 +98,54 @@ class ControlRelayTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="obs-relay-test-")
         self.addCleanup(self.temp.cleanup)
-        self.api_port, self.control_port = unused_port(), unused_port()
-        while self.api_port == self.control_port:
-            self.control_port = unused_port()
+        ports = set()
+        while len(ports) < 4:
+            ports.add(unused_port())
+        self.api_port, self.control_port, self.srtla_port, self.srt_port = ports
         config = Path(self.temp.name)
-        (config / "relay.yml").write_text(f"ports:\n  api: {self.api_port}\n  obs_control: {self.control_port}\n")
+        (config / "relay.yml").write_text(
+            f"ports:\n  api: {self.api_port}\n  obs_control: {self.control_port}\n"
+            f"  srtla: {self.srtla_port}\n  srtla_srt: {self.srt_port}\n"
+        )
         self.process = None
         self.addCleanup(self.stop_process)
         self.start_relay("127.0.0.1")
         self.api_key = (config / "api-key").read_text().strip()
         self.obs_key = (config / "obs-key").read_text().strip()
 
-    def start_relay(self, public_host):
+    def start_relay(self, public_host, discovery_url="", binary=None):
         env = os.environ.copy()
         env["RELAY_CONFIG_DIR"] = self.temp.name
         if public_host is None:
             env.pop("RELAY_PUBLIC_HOST", None)
-            if os.name == "nt":
-                shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "where.exe",
-                                Path(self.temp.name) / "curl.exe")
-            else:
-                fake_curl = Path(self.temp.name) / "curl"
-                fake_curl.write_text("#!/bin/sh\nexit 1\n")
-                fake_curl.chmod(0o755)
-            env["PATH"] = self.temp.name + os.pathsep + env.get("PATH", "")
+            env["RELAY_IP_DISCOVERY_URL"] = discovery_url
         else:
             env["RELAY_PUBLIC_HOST"] = public_host
-        binary = os.environ.get("RELAY_TEST_BINARY")
+        binary = binary or os.environ.get("RELAY_TEST_BINARY")
         if not binary:
             self.skipTest("Set RELAY_TEST_BINARY to the built relay executable")
-        self.process = subprocess.Popen([binary], env=env, cwd=self.temp.name,
+        self.process = subprocess.Popen([Path(binary).resolve()], env=env, cwd=self.temp.name,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             if self.process.poll() is not None:
                 self.fail(f"Relay exited during startup: {self.process.returncode}")
             try:
-                with socket.create_connection(("127.0.0.1", self.control_port), timeout=.2):
+                with socket.create_connection(("127.0.0.1", self.api_port), timeout=.2), \
+                     socket.create_connection(("127.0.0.1", self.control_port), timeout=.2):
                     break
             except OSError:
                 time.sleep(.1)
         else:
-            self.fail("Control port did not start")
+            self.fail("Relay ports did not start")
 
     def stop_process(self):
         if self.process is not None and self.process.poll() is None:
             self.process.terminate()
-            self.process.wait(timeout=10)
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=5)
 
     def http(self, path, key=None, method="GET", body=None):
         request = urllib.request.Request(f"https://127.0.0.1:{self.control_port}{path}", data=body,
@@ -163,6 +167,108 @@ class ControlRelayTest(unittest.TestCase):
             response = error
         with response:
             return response.status, response.read()
+
+    def feeds(self, method="GET", key=None, query=""):
+        body = json.dumps({"protocol": "SRTLA", "streamKey": key}).encode() if key else None
+        request = urllib.request.Request(f"https://127.0.0.1:{self.api_port}/feeds{query}",
+                                         method=method, data=body,
+                                         headers={"Authorization": self.api_key, "Content-Type": "application/json"})
+        try:
+            response = urllib.request.urlopen(request, context=ssl._create_unverified_context(), timeout=6)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            return response.status, json.loads(response.read() or b"null")
+
+    def start_feed(self, key):
+        status, info = self.feeds("POST", key)
+        self.assertEqual(status, 202)
+        self.assertEqual(info["readPort"], self.srt_port)
+        self.assertEqual(info["readStreamId"], key + "-client")
+        for _ in range(100):
+            entry = next(item for item in self.feeds()[1] if item["streamKey"] == key)
+            if entry["status"] != "starting":
+                self.assertEqual(entry["status"], "running", entry)
+                self.assertFalse(entry["available"])
+                return
+            time.sleep(.05)
+        self.fail(f"Feed {key} never started")
+
+    def test_shared_srtla_listener_and_waiters(self):
+        def broker_pid():
+            with socket.create_connection(("127.0.0.1", self.srt_port), timeout=2) as sock:
+                with sock.makefile("rb") as stream:
+                    return json.loads(stream.readline())["PID"]
+
+        self.start_feed("first")
+        pid = broker_pid()
+        self.start_feed("second")
+        for key in ("first", "first-client", "first-stats"):
+            self.assertEqual(self.feeds("POST", key)[0], 409)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            query = "?streamKey=first&knownAvailable=0&waitMs=4000"
+            waiting = [pool.submit(self.feeds, query=query) for _ in range(16)]
+            time.sleep(.2)
+            self.assertFalse(any(f.done() for f in waiting))
+            self.assertEqual(self.feeds("DELETE", "first")[0], 202)
+            for future in waiting:
+                status, entries = future.result(timeout=2)
+                self.assertEqual(status, 200)
+                self.assertEqual([entry["streamKey"] for entry in entries], ["second"])
+        self.assertEqual(broker_pid(), pid)
+        self.assertEqual(self.feeds("DELETE", "second")[0], 202)
+
+    @unittest.skipIf(os.name == "nt", "go-irl fixture uses a POSIX script")
+    def test_srtla_publisher_events(self):
+        # Replay the pinned go-irl CLI messages without requiring an encoder.
+        self.stop_process()
+        binary = Path(self.temp.name) / "obs-relay"
+        shutil.copy2(os.environ["RELAY_TEST_BINARY"], binary)
+        helper = binary.with_name("go-irl")
+        helper.write_text("""#!/usr/bin/env python3
+import socket, sys
+port = int(next(arg.split('=')[1] for arg in sys.argv if arg.startswith('-srt-port=')))
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', port))
+    listener.listen()
+    print('Listening on shared SRTLA UDP :5000', file=sys.stderr, flush=True)
+    with listener.accept()[0] as publisher:
+        print('SRTLA stream connected to relay from 127.0.0.1:1234', file=sys.stderr, flush=True)
+        publisher.recv(1)
+    print('SRTLA stream disconnected from relay: EOF', file=sys.stderr, flush=True)
+    listener.accept()
+""")
+        helper.chmod(0o755)
+        self.start_relay("127.0.0.1", binary=binary)
+        self.start_feed("camera")
+        query = "?streamKey=camera&waitMs=2000&knownAvailable="
+        with socket.create_connection(("127.0.0.1", self.srt_port), timeout=2):
+            self.assertTrue(self.feeds(query=query + "0")[1][0]["available"])
+        self.assertFalse(self.feeds(query=query + "1")[1][0]["available"])
+
+    def test_key_rotation_with_preserved_timestamp(self):
+        self.assertEqual(self.api_address(self.api_key)[0], 200)
+        path = Path(self.temp.name) / "api-key"
+        previous = path.stat()
+        replacement = os.urandom(32).hex()
+        path.write_text(replacement)
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        self.assertEqual(self.api_address(self.api_key)[0], 401)
+        self.assertEqual(self.api_address(replacement)[0], 200)
+
+    @unittest.skipIf(os.name == "nt", "terminate sends SIGTERM on POSIX")
+    def test_shutdown_during_ip_discovery(self):
+        self.stop_process()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(4)
+            self.start_relay(None, f"http://127.0.0.1:{listener.getsockname()[1]}/")
+            with listener.accept()[0] as connection:
+                connection.settimeout(4)
+                self.assertTrue(connection.recv(4096))
+                self.process.terminate()
+                self.assertEqual(self.process.wait(timeout=5), 0)
 
     def test_public_control_address(self):
         self.assertEqual(self.api_address("")[0], 401)
@@ -251,6 +357,38 @@ class ControlRelayTest(unittest.TestCase):
             waiting = pool.submit(self.http, "/startStream", self.api_key, "POST", b"")
             obs.receive()
             self.assertEqual(waiting.result(timeout=20)[0], 504)
+
+    def test_api_hardening_and_graceful_shutdown(self):
+        # Unauthenticated requests are rejected in pre-routing before reading body
+        req = urllib.request.Request(
+            f"https://127.0.0.1:{self.api_port}/feeds",
+            data=b'{"protocol":"SRT","streamKey":"test"}',
+            method="POST",
+            headers={"Authorization": "wrong", "Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, context=ssl._create_unverified_context(), timeout=5)
+        self.assertEqual(ctx.exception.code, 401)
+        ctx.exception.close()
+
+        # Invalid streamKey characters (path traversal / spaces) rejected with 400
+        req_bad = urllib.request.Request(
+            f"https://127.0.0.1:{self.api_port}/feeds",
+            data=b'{"protocol":"SRT","streamKey":"../bad key"}',
+            method="POST",
+            headers={"Authorization": self.api_key, "Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+            urllib.request.urlopen(req_bad, context=ssl._create_unverified_context(), timeout=5)
+        self.assertEqual(ctx_bad.exception.code, 400)
+        self.assertIn("streamKey must be", json.loads(ctx_bad.exception.read())["error"])
+        ctx_bad.exception.close()
+
+        # Graceful SIGTERM exits cleanly with code 0 on POSIX
+        if os.name != "nt":
+            self.process.terminate()
+            self.assertEqual(self.process.wait(timeout=5), 0)
+            self.process = None
 
 
 if __name__ == "__main__":

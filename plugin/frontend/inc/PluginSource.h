@@ -11,6 +11,7 @@
 #include <ConnectionHandler.h>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -100,7 +101,12 @@ private:
 	static constexpr int c_defaultSrtLatencyMs = 1000;
 	static constexpr int c_minSrtLatencyMs = 100;
 	static constexpr int c_maxSrtLatencyMs = 5000;
-	static constexpr int c_qrKeyframeIntervalSec = 2;
+	static constexpr int c_srtLatencyStepMs = 50;
+	static constexpr int c_qrKeyframeIntervalSec = 1;
+	static constexpr int c_qrRowOffsetAfterStreamUrl = 2;
+	static constexpr uint32_t c_defaultVideoWidth = 1280;
+	static constexpr uint32_t c_defaultVideoHeight = 720;
+	static constexpr int c_videoWidthShift = 32;
 	static constexpr const char *c_qrNamePrefix = "pluginSourceQr";
 
 	static void deleteOnOwningThread(QObject *object);
@@ -115,15 +121,26 @@ private:
 				     bool show);
 	void scheduleAppQrCodes(bool show) const;
 
+	struct Lifetime {
+		std::recursive_mutex mutex;
+		bool alive{true};
+		uint64_t generation{0};
+	};
+
+	template<typename... Args> auto guarded(void (PluginSource::*method)(Args...));
+	template<typename Handler> void connectHandlerSignals(Handler *handler);
+
 	obs_source_t *m_source = nullptr;
-	uint32_t m_width{1280};
-	uint32_t m_height{720};
-	std::atomic<uint64_t> m_videoSize{0};
+	std::shared_ptr<Lifetime> m_lifetime{std::make_shared<Lifetime>()};
+	std::atomic<uint64_t> m_videoSize{(static_cast<uint64_t>(c_defaultVideoWidth) << c_videoWidthShift) |
+					  c_defaultVideoHeight};
 	bool m_activated{false};
 	bool m_running{false};
+	bool m_destroying{false};
 	std::string m_streamId;
 	std::string m_streamUrl;
 	int m_srtLatencyMs{c_defaultSrtLatencyMs};
+	bool m_forceSoftwareVideoDecoder{false};
 	QString m_connectionError;
 	mutable std::mutex m_connectionErrorMutex;
 	StreamProtocol m_protocol{};
@@ -132,6 +149,7 @@ private:
 	SRT_FrameReceiver *m_frameReceiver{nullptr};
 	mutable std::mutex m_frameReceiverMutex;
 	StreamHandler *m_streamHandler{nullptr};
+	std::string m_streamHandlerStreamId;
 
 	std::map<AVCodecID, std::vector<DecoderInfo>> m_decoderInfos;
 	std::map<AVCodecID, const AVCodec *> m_selectedCodecs;

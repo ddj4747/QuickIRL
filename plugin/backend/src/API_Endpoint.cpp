@@ -10,30 +10,66 @@
 #include <QThread>
 #include <QUuid>
 
+#include <openssl/crypto.h>
+#include <openssl/sha.h>
+
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <util/platform.h>
 #include <util/bmem.h>
 
-void API_Endpoint::runOnUiThread(const std::function<void()> &function) {
+bool API_Endpoint::constantTimeEquals(const std::string &a, const std::string &b) {
+	unsigned char hashA[SHA256_DIGEST_LENGTH] = {};
+	unsigned char hashB[SHA256_DIGEST_LENGTH] = {};
+	SHA256(reinterpret_cast<const unsigned char *>(a.data()), a.size(), hashA);
+	SHA256(reinterpret_cast<const unsigned char *>(b.data()), b.size(), hashB);
+	return CRYPTO_memcmp(hashA, hashB, SHA256_DIGEST_LENGTH) == 0 && a.size() == b.size();
+}
+
+bool API_Endpoint::runOnUiThread(const std::function<void()> &function) {
 	if (getInstance().m_stopping.load()) {
-		return;
+		return false;
 	}
 
 	QCoreApplication *app = QCoreApplication::instance();
 	if (!app || QThread::currentThread() == app->thread()) {
 		function();
-		return;
+		return true;
 	}
 
+	bool executed = false;
 	QMetaObject::invokeMethod(
 		app,
-		[&function] {
+		[&function, &executed] {
 			if (!getInstance().m_stopping.load()) {
 				function();
+				executed = true;
 			}
 		},
 		Qt::BlockingQueuedConnection);
+	return executed;
+}
+
+bool API_Endpoint::postToUiThread(std::function<void()> function) {
+	if (getInstance().m_stopping.load()) {
+		return false;
+	}
+
+	QCoreApplication *app = QCoreApplication::instance();
+	if (!app || QThread::currentThread() == app->thread()) {
+		function();
+		return true;
+	}
+
+	return QMetaObject::invokeMethod(
+		app,
+		[fn = std::move(function)]() {
+			if (!getInstance().m_stopping.load()) {
+				fn();
+			}
+		},
+		Qt::QueuedConnection);
 }
 
 API_Endpoint &API_Endpoint::getInstance() {
@@ -42,29 +78,28 @@ API_Endpoint &API_Endpoint::getInstance() {
 }
 
 bool API_Endpoint::start() {
-	m_stopping = false;
+	if (m_httpThread.joinable()) {
+		return true;
+	}
 
-	const char *dataPathRaw = obs_get_module_data_path(obs_current_module());
-	if (!dataPathRaw) {
-		obs_log(LOG_ERROR, "Plugin data folder wasn't found.");
+	m_stopping.store(false);
+
+	char *configDir = obs_module_config_path("");
+	if (!configDir) {
+		obs_log(LOG_ERROR, "Plugin config folder wasn't found.");
 		return false;
 	}
 
-	const std::filesystem::path dataPath(dataPathRaw);
-	const std::filesystem::path keyPath(dataPath / "key.pem");
-	const std::filesystem::path certPath(dataPath / "cert.pem");
+	os_mkdirs(configDir);
+	const std::filesystem::path configPath(configDir);
+	bfree(configDir);
 
-	if (!CertificateManager::isCertificateValid(certPath) || !CertificateManager::isPrivateKeyValid(keyPath) ||
-	    !CertificateManager::keysMatch(keyPath, certPath)) {
-		if (!CertificateManager::generateCertificate(keyPath, certPath)) {
-			return false;
-		}
-	}
+	const std::filesystem::path keyPath(configPath / "key.pem");
+	const std::filesystem::path certPath(configPath / "cert.pem");
 
-	char *configDir = obs_module_config_path("");
-	if (configDir) {
-		os_mkdirs(configDir);
-		bfree(configDir);
+	if (!CertificateManager::ensureValidCertificate(keyPath, certPath)) {
+		obs_log(LOG_ERROR, "Failed to initialize TLS certificate in config folder.");
+		return false;
 	}
 
 	char *settingsPath = obs_module_config_path(QString("%1_config.json").arg(PLUGIN_NAME).toUtf8().constData());
@@ -91,10 +126,12 @@ bool API_Endpoint::start() {
 		}
 	}
 
+	bool initialEnabled = true;
 	{
 		std::lock_guard<std::mutex> lock(m_authMutex);
 		m_accessKey = obs_helpers::toStdString(accessKey);
 		m_enabled = obs_data_get_bool(settings, "webPanelEnabled");
+		initialEnabled = m_enabled;
 	}
 
 	obs_data_release(settings);
@@ -106,6 +143,19 @@ bool API_Endpoint::start() {
 		return false;
 	}
 
+	m_server->set_tcp_nodelay(true);
+	m_server->set_read_timeout(API_TIMEOUT_SECONDS, 0);
+	m_server->set_write_timeout(API_TIMEOUT_SECONDS, 0);
+	m_server->set_keep_alive_timeout(API_TIMEOUT_SECONDS);
+	m_server->set_payload_max_length(API_MAX_PAYLOAD_BYTES);
+
+	m_server->set_pre_routing_handler([this](const httplib::Request &req, httplib::Response &res) {
+		if (!authorize(req, res)) {
+			return httplib::Server::HandlerResponse::Handled;
+		}
+		return httplib::Server::HandlerResponse::Unhandled;
+	});
+
 	registerEndpoints();
 	if (!m_server->bind_to_port(API_SERVER_HOST, API_SERVER_PORT)) {
 		obs_log(LOG_ERROR, "API endpoint failed to bind to %s:%d", API_SERVER_HOST, API_SERVER_PORT);
@@ -116,27 +166,32 @@ bool API_Endpoint::start() {
 	m_portForwarder = std::make_unique<PortForwarder>(getPort(), PortForwarder::Protocol::TCP);
 	QObject::connect(m_portForwarder.get(), &PortForwarder::availabilityChanged, m_portForwarder.get(),
 			 [this](const bool available) {
-				 if (available && m_portForwarder && !m_portForwarder->isForwarded()) {
+				 bool enabled = false;
+				 {
+					 std::lock_guard<std::mutex> lock(m_authMutex);
+					 enabled = m_enabled;
+				 }
+				 if (enabled && available && m_portForwarder && !m_portForwarder->isForwarded()) {
 					 obs_log(LOG_INFO, "UPnP became available; forwarding API endpoint port %u.",
 						 getPort());
 					 m_portForwarder->forward();
 				 }
 			 });
-	if (PortForwarder::isForwardingPossible()) {
+	if (initialEnabled && PortForwarder::isForwardingPossible()) {
 		m_portForwarder->forward();
 	}
 
-	m_httpExited = false;
+	m_httpExited.store(false);
 	m_httpThread = std::thread([this] {
 		m_server->listen_after_bind();
-		m_httpExited = true;
+		m_httpExited.store(true);
 	});
 
 	return true;
 }
 
 void API_Endpoint::stop() {
-	m_stopping = true;
+	m_stopping.store(true);
 
 	if (m_server) {
 		m_server->stop();
@@ -147,12 +202,13 @@ void API_Endpoint::stop() {
 
 		while (app && QThread::currentThread() == app->thread() && !m_httpExited.load()) {
 			QCoreApplication::processEvents();
-			QThread::msleep(1);
+			QThread::msleep(SHUTDOWN_POLL_INTERVAL_MS);
 		}
 
 		m_httpThread.join();
 	}
 
+	m_server.reset();
 	m_portForwarder.reset();
 }
 
@@ -166,12 +222,12 @@ bool API_Endpoint::authorize(const httplib::Request &req, httplib::Response &res
 	}
 
 	if (!enabled) {
-		res.status = 403;
+		res.status = httplib::StatusCode::Forbidden_403;
 		return false;
 	}
 
-	if (accessKey.empty() || req.get_header_value("Authorization") != accessKey) {
-		res.status = 401;
+	if (accessKey.empty() || !constantTimeEquals(req.get_header_value("Authorization"), accessKey)) {
+		res.status = httplib::StatusCode::Unauthorized_401;
 		return false;
 	}
 
@@ -183,9 +239,27 @@ void API_Endpoint::setAccessKey(const std::string &accessKey) {
 	m_accessKey = accessKey;
 }
 
+void API_Endpoint::updatePortForwarderState(const bool enabled) {
+	if (!m_portForwarder) {
+		return;
+	}
+
+	if (enabled) {
+		if (PortForwarder::isForwardingPossible() && !m_portForwarder->isForwarded()) {
+			m_portForwarder->forward();
+		}
+	} else if (m_portForwarder->isForwarded()) {
+		m_portForwarder->close();
+	}
+}
+
 void API_Endpoint::setEnabled(const bool enabled) {
-	std::lock_guard<std::mutex> lock(m_authMutex);
-	m_enabled = enabled;
+	{
+		std::lock_guard<std::mutex> lock(m_authMutex);
+		m_enabled = enabled;
+	}
+
+	postToUiThread([this, enabled]() { updatePortForwarderState(enabled); });
 }
 
 uint16_t API_Endpoint::getPort() {
@@ -206,123 +280,101 @@ QString API_Endpoint::getIp() const {
 }
 
 void API_Endpoint::registerEndpoints() const {
-	m_server->Get("/getBitrates", [this](const httplib::Request &req, httplib::Response &res) {
-		if (!authorize(req, res)) {
-			return;
-		}
-
+	m_server->Get("/getBitrates", [](const httplib::Request &, httplib::Response &res) {
 		const std::vector<std::pair<std::string, uint64_t>> bitrates = PluginSource::getBitrates();
 
 		nlohmann::json responseJson = nlohmann::json::array();
 		for (const auto &[name, bitrate] : bitrates) {
-			responseJson.push_back(nlohmann::json::object());
-			responseJson.back()["sourceName"] = name;
-			responseJson.back()["bitrate"] = bitrate;
+			responseJson.push_back({{"sourceName", name}, {"bitrate", bitrate}});
 		}
 
-		res.body = responseJson.dump();
-		res.status = 200;
+		res.set_content(responseJson.dump(), "application/json");
+		res.status = httplib::StatusCode::OK_200;
 	});
 
-	m_server->Get("/getSceneList", [this](const httplib::Request &req, httplib::Response &res) {
-		if (!authorize(req, res)) {
-			return;
-		}
-
+	m_server->Get("/getSceneList", [](const httplib::Request &, httplib::Response &res) {
 		struct SceneEntry {
 			std::string name;
 			bool current{false};
 		};
 
 		std::vector<SceneEntry> scenes;
-		runOnUiThread([&scenes] {
-			obs_frontend_source_list sceneList = {};
-			obs_frontend_get_scenes(&sceneList);
-			obs_source_t *currentScene = obs_frontend_get_current_scene();
+		if (!runOnUiThread([&scenes] {
+			    obs_frontend_source_list sceneList = {};
+			    obs_frontend_get_scenes(&sceneList);
+			    obs_source_t *currentScene = obs_frontend_get_current_scene();
 
-			for (size_t i = 0; i < sceneList.sources.num; i++) {
-				const obs_source_t *source = sceneList.sources.array[i];
-				if (!source) {
-					continue;
-				}
+			    scenes.reserve(sceneList.sources.num);
+			    for (size_t i = 0; i < sceneList.sources.num; i++) {
+				    const obs_source_t *source = sceneList.sources.array[i];
+				    if (!source) {
+					    continue;
+				    }
 
-				const char *name = obs_source_get_name(source);
-				scenes.push_back({name ? name : "", source == currentScene});
-			}
+				    const char *name = obs_source_get_name(source);
+				    scenes.push_back({name ? name : "", source == currentScene});
+			    }
 
-			obs_source_release(currentScene);
-			obs_frontend_source_list_free(&sceneList);
-		});
+			    obs_source_release(currentScene);
+			    obs_frontend_source_list_free(&sceneList);
+		    })) {
+			res.status = httplib::StatusCode::ServiceUnavailable_503;
+			return;
+		}
 
 		nlohmann::json responseJson = nlohmann::json::array();
 		for (const auto &[name, current] : scenes) {
-			responseJson.push_back(nlohmann::json::object());
-			responseJson.back()["currentScene"] = current;
-			responseJson.back()["sceneName"] = name;
+			responseJson.push_back({{"currentScene", current}, {"sceneName", name}});
 		}
 
-		res.body = responseJson.dump();
-		res.status = 200;
+		res.set_content(responseJson.dump(), "application/json");
+		res.status = httplib::StatusCode::OK_200;
 	});
 
-	m_server->Post("/setActiveScene", [this](const httplib::Request &req, httplib::Response &res) {
-		if (!authorize(req, res)) {
-			return;
-		}
+	m_server->Post("/setActiveScene", [](const httplib::Request &req, httplib::Response &res) {
 		if (!req.has_param("sceneName")) {
-			res.status = 400;
+			res.status = httplib::StatusCode::BadRequest_400;
 			return;
 		}
 
 		const std::string sceneName = req.get_param_value("sceneName");
 		obs_source_t *source = obs_get_source_by_name(sceneName.c_str());
-		if (!source) {
-			res.status = 400;
+		if (!source || !obs_source_is_scene(source)) {
+			obs_source_release(source);
+			res.status = httplib::StatusCode::BadRequest_400;
 			return;
 		}
 
-		runOnUiThread([source] { obs_frontend_set_current_scene(source); });
+		const bool switched = runOnUiThread([source] { obs_frontend_set_current_scene(source); });
 		obs_source_release(source);
-		res.status = 200;
+		res.status = switched ? httplib::StatusCode::OK_200 : httplib::StatusCode::ServiceUnavailable_503;
 	});
 
-	m_server->Post("/startStream", [this](const httplib::Request &req, httplib::Response &res) {
-		if (!authorize(req, res)) {
-			return;
-		}
-
-		runOnUiThread([] { obs_frontend_streaming_start(); });
-		res.status = 200;
+	m_server->Post("/startStream", [](const httplib::Request &, httplib::Response &res) {
+		res.status = runOnUiThread([] { obs_frontend_streaming_start(); })
+				     ? httplib::StatusCode::OK_200
+				     : httplib::StatusCode::ServiceUnavailable_503;
 	});
 
-	m_server->Post("/stopStream", [this](const httplib::Request &req, httplib::Response &res) {
-		if (!authorize(req, res)) {
-			return;
-		}
-
-		runOnUiThread([] { obs_frontend_streaming_stop(); });
-		res.status = 200;
+	m_server->Post("/stopStream", [](const httplib::Request &, httplib::Response &res) {
+		res.status = runOnUiThread([] { obs_frontend_streaming_stop(); })
+				     ? httplib::StatusCode::OK_200
+				     : httplib::StatusCode::ServiceUnavailable_503;
 	});
 
-	m_server->Get("/streamState", [this](const httplib::Request &req, httplib::Response &res) {
-		if (!authorize(req, res)) {
-			return;
-		}
-
+	m_server->Get("/streamState", [](const httplib::Request &, httplib::Response &res) {
 		bool streaming = false;
-		runOnUiThread([&streaming] { streaming = obs_frontend_streaming_active(); });
-
-		nlohmann::json responseJson = nlohmann::json::object();
-		responseJson["status"] = streaming;
-		res.body = responseJson.dump();
-		res.status = 200;
-	});
-
-	m_server->Get("/getPluginSources", [this](const httplib::Request &req, httplib::Response &res) {
-		if (!authorize(req, res)) {
+		if (!runOnUiThread([&streaming] { streaming = obs_frontend_streaming_active(); })) {
+			res.status = httplib::StatusCode::ServiceUnavailable_503;
 			return;
 		}
 
+		const nlohmann::json responseJson = {{"status", streaming}};
+		res.set_content(responseJson.dump(), "application/json");
+		res.status = httplib::StatusCode::OK_200;
+	});
+
+	m_server->Get("/getPluginSources", [](const httplib::Request &, httplib::Response &res) {
 		struct SourceEntry {
 			std::string name;
 			obs_source_t *source{nullptr};
@@ -356,13 +408,12 @@ void API_Endpoint::registerEndpoints() const {
 		nlohmann::json responseJson = nlohmann::json::array();
 		for (const auto &[name, source] : sources) {
 			const PluginSource *pluginSource = PluginSource::fromSource(source);
-			responseJson.push_back(nlohmann::json::object());
-			responseJson.back()["sourceName"] = name;
-			responseJson.back()["streamActive"] = pluginSource && pluginSource->active();
+			responseJson.push_back(
+				{{"sourceName", name}, {"streamActive", pluginSource && pluginSource->active()}});
 			obs_source_release(source);
 		}
 
-		res.body = responseJson.dump();
-		res.status = 200;
+		res.set_content(responseJson.dump(), "application/json");
+		res.status = httplib::StatusCode::OK_200;
 	});
 }

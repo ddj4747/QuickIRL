@@ -1,23 +1,32 @@
 #include <MediamtxManager.h>
 #include <MediaMtxConfig.h>
+#include <ProcessStop.h>
 
+#include <QByteArray>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QUrl>
+#include <QJsonParseError>
 #include <QProcessEnvironment>
+#include <QUrl>
 #include <QVariant>
-#include <QByteArray>
 #include <QtNetwork/QNetworkReply>
 
 #include <algorithm>
-#include <spdlog/spdlog.h>
 #include <filesystem>
+#include <spdlog/spdlog.h>
 #include <vector>
 
-static constexpr int c_stopTimeoutMs = 5000;
-static constexpr int c_inputStatusPollMs = 1000;
-static constexpr int c_inputStatusTimeoutMs = 2000;
+#ifdef __linux__
+#include <csignal>
+#include <sys/prctl.h>
+#include <unistd.h>
+#endif
+
+bool MediamtxManager::isHttpSuccess(const QVariant &status) {
+	return status.isValid() && status.toInt() / c_httpStatusClassDivisor == c_httpSuccessClass;
+}
 
 MediamtxManager::MediamtxManager(const QString &executablePath, const QString &configPath, const RelayConfig &config)
 	: m_executablePath(executablePath),
@@ -28,7 +37,6 @@ MediamtxManager::MediamtxManager(const QString &executablePath, const QString &c
 
 	m_inputStatusTimer->setInterval(c_inputStatusPollMs);
 	connect(m_inputStatusTimer, &QTimer::timeout, this, &MediamtxManager::pollInputAvailability);
-	m_inputStatusTimer->start();
 }
 
 MediamtxManager::~MediamtxManager() {
@@ -37,8 +45,7 @@ MediamtxManager::~MediamtxManager() {
 	}
 
 	(void)m_process->disconnect(this);
-	m_process->kill();
-	m_process->waitForFinished(c_stopTimeoutMs);
+	process_stop::andWait(m_process);
 	m_process = nullptr;
 }
 
@@ -51,7 +58,12 @@ void MediamtxManager::startServer() {
 
 	if (!MediaMtxConfig::write(m_configPath, m_config, error)) {
 		spdlog::error("failed to write MediaMTX configuration: {}", error.toStdString());
+		std::deque<PendingInput> failedPending;
+		failedPending.swap(m_pendingInputs);
 		emit serverError(ServerError::FailedToStart);
+		for (const PendingInput &pending : failedPending) {
+			emit inputError(QString::fromStdString(pending.streamId), error);
+		}
 		return;
 	}
 
@@ -59,6 +71,17 @@ void MediamtxManager::startServer() {
 	m_apiReady = false;
 	m_stdoutBuffer.clear();
 	m_process = new QProcess(this);
+	m_process->setWorkingDirectory(QFileInfo(m_configPath).absolutePath());
+
+#ifdef __linux__
+	const pid_t parentPid = ::getpid();
+	m_process->setChildProcessModifier([parentPid]() {
+		(void)::prctl(PR_SET_PDEATHSIG, SIGTERM);
+		if (::getppid() != parentPid) {
+			::_exit(0);
+		}
+	});
+#endif
 
 	QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
 	for (const QString &name : environment.keys()) {
@@ -73,6 +96,9 @@ void MediamtxManager::startServer() {
 	connect(m_process, &QProcess::finished, this, &MediamtxManager::onProcessFinished);
 	connect(m_process, &QProcess::readyReadStandardOutput, this, &MediamtxManager::readProcessOutput);
 	connect(m_process, &QProcess::readyReadStandardError, this, [this]() {
+		if (m_process == nullptr) {
+			return;
+		}
 		const QByteArray output = m_process->readAllStandardError().trimmed();
 
 		if (!output.isEmpty())
@@ -88,15 +114,24 @@ void MediamtxManager::readProcessOutput() {
 	}
 
 	m_stdoutBuffer.append(m_process->readAllStandardOutput());
+	qsizetype cursor = 0;
 	qsizetype newline = 0;
 
-	while ((newline = m_stdoutBuffer.indexOf('\n')) >= 0) {
-		const QByteArray line = m_stdoutBuffer.left(newline).trimmed();
-		m_stdoutBuffer.remove(0, newline + 1);
+	while ((newline = m_stdoutBuffer.indexOf('\n', cursor)) >= 0) {
+		const QByteArray line = m_stdoutBuffer.mid(cursor, newline - cursor).trimmed();
+		cursor = newline + 1;
 
 		if (!line.isEmpty()) {
 			handleOutputLine(line);
 		}
+	}
+
+	if (cursor > 0) {
+		m_stdoutBuffer.remove(0, cursor);
+	}
+
+	if (m_stdoutBuffer.size() > c_maxOutputBufferBytes) {
+		m_stdoutBuffer.clear();
 	}
 }
 
@@ -107,6 +142,7 @@ void MediamtxManager::handleOutputLine(const QByteArray &line) {
 		m_apiReady = true;
 		emit serverStarted();
 		flushPendingInputs();
+		updateStatusTimerState();
 		return;
 	}
 
@@ -121,8 +157,8 @@ void MediamtxManager::handleOutputLine(const QByteArray &line) {
 		if (markerPos > nameStart) {
 			const QString mediaPath = QString::fromUtf8(line.mid(nameStart, markerPos - nameStart));
 
-			for (const std::pair<const std::string, std::pair<StreamProtocol, bool>> &entry : m_inputs) {
-				if (pathName(entry.first, entry.second.first) == mediaPath) {
+			for (const std::pair<const std::string, TrackedInput> &entry : m_inputs) {
+				if (entry.second.mediaPath == mediaPath) {
 					setInputAvailability(entry.first, true);
 					return;
 				}
@@ -137,16 +173,30 @@ void MediamtxManager::handleOutputLine(const QByteArray &line) {
 }
 
 void MediamtxManager::setInputAvailability(const std::string &streamId, const bool available) {
-	const std::map<std::string, std::pair<StreamProtocol, bool>>::iterator input = m_inputs.find(streamId);
+	const std::map<std::string, TrackedInput>::iterator input = m_inputs.find(streamId);
 
-	if (input == m_inputs.end() || input->second.second == available) {
+	if (input == m_inputs.end() || input->second.available == available) {
 		return;
 	}
 
-	input->second.second = available;
+	input->second.available = available;
 	++m_statusPollGeneration;
 	emit available ? inputAvailable(QString::fromStdString(streamId))
 		       : inputUnavailable(QString::fromStdString(streamId));
+}
+
+void MediamtxManager::updateStatusTimerState() {
+	if (m_inputStatusTimer == nullptr) {
+		return;
+	}
+
+	if (ready() && !m_inputs.empty()) {
+		if (!m_inputStatusTimer->isActive()) {
+			m_inputStatusTimer->start();
+		}
+	} else if (m_inputStatusTimer->isActive()) {
+		m_inputStatusTimer->stop();
+	}
 }
 
 void MediamtxManager::stopServer() {
@@ -155,7 +205,7 @@ void MediamtxManager::stopServer() {
 	}
 
 	m_stopRequested = true;
-	m_process->kill();
+	process_stop::request(m_process);
 }
 
 bool MediamtxManager::running() const {
@@ -179,6 +229,19 @@ void MediamtxManager::onProcessErrorOccurred(const QProcess::ProcessError error)
 }
 
 void MediamtxManager::onProcessFinished(const int exitCode, const QProcess::ExitStatus exitStatus) {
+	readProcessOutput();
+	if (m_process != nullptr) {
+		const QByteArray trailingErr = m_process->readAllStandardError().trimmed();
+		if (!trailingErr.isEmpty()) {
+			spdlog::warn("mediamtx: {}", trailingErr.constData());
+		}
+	}
+	const QByteArray trailingOut = m_stdoutBuffer.trimmed();
+	m_stdoutBuffer.clear();
+	if (!trailingOut.isEmpty()) {
+		spdlog::info("mediamtx: {}", trailingOut.constData());
+	}
+
 	const bool requested = m_stopRequested;
 
 	spdlog::log(requested ? spdlog::level::info : spdlog::level::err, "mediamtx exited with code {} ({})", exitCode,
@@ -194,11 +257,11 @@ void MediamtxManager::onProcessFinished(const int exitCode, const QProcess::Exit
 
 void MediamtxManager::terminateProcess() {
 	(void)m_process->disconnect(this);
-	m_process->kill();
-	m_process->waitForFinished(c_stopTimeoutMs);
+	process_stop::andWait(m_process);
 	m_process->deleteLater();
 	m_process = nullptr;
 	m_stopRequested = false;
+	updateStatusTimerState();
 }
 
 void MediamtxManager::cleanupProcess() {
@@ -215,13 +278,14 @@ void MediamtxManager::cleanupProcess() {
 	m_statusPollPending = false;
 	m_statusPollDirty = false;
 	++m_statusPollGeneration;
+	++m_processGeneration;
 	m_pendingInputs.clear();
 	m_inputs.clear();
+	m_inFlightAdds.clear();
+	updateStatusTimerState();
 }
 
 void MediamtxManager::addInput(const std::string &streamId, const StreamProtocol protocol, const std::string &ip) {
-	const QString qname = QString::fromStdString(streamId);
-
 	if (!running()) {
 		m_pendingInputs.push_back({streamId, protocol, ip});
 		startServer();
@@ -293,7 +357,8 @@ void MediamtxManager::addInputWhenReady(const std::string &streamId, const Strea
 	body["source"] = "publisher";
 
 	const QString publishUrl = publishLink(streamId, protocol, ip);
-	const QString encodedPathName = QString::fromLatin1(QUrl::toPercentEncoding(pathName(streamId, protocol)));
+	const QString mediaPath = pathName(streamId, protocol);
+	const QString encodedPathName = QString::fromLatin1(QUrl::toPercentEncoding(mediaPath));
 
 	if (publishUrl.isEmpty() || protocol == StreamProtocol::SRTLA) {
 		emit inputError(qname, QStringLiteral("Unsupported protocol"));
@@ -305,38 +370,56 @@ void MediamtxManager::addInputWhenReady(const std::string &streamId, const Strea
 
 	QNetworkRequest request(requestUrl);
 	request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+	request.setTransferTimeout(c_apiRequestTimeoutMs);
 
+	m_inFlightAdds.insert(streamId);
 	const QJsonDocument doc(body);
 	QNetworkReply *const reply = m_networkAccessManager->sendCustomRequest(request, "POST", doc.toJson());
 
-	connect(reply, &QNetworkReply::finished, this, [this, reply, qname, publishUrl, streamId, protocol]() {
-		const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
+	connect(reply, &QNetworkReply::finished, this,
+		[this, reply, qname, publishUrl, streamId, protocol, mediaPath, process = m_processGeneration]() {
+			if (process != m_processGeneration) {
+				reply->deleteLater();
+				return;
+			}
 
-		if (reply->error() != QNetworkReply::NoError || !status.isValid() || status.toInt() / 100 != 2) {
-			const QString error = reply->error() != QNetworkReply::NoError
-						      ? reply->errorString()
-						      : QStringLiteral("HTTP %1").arg(status.toInt());
+			const bool stillWanted = m_inFlightAdds.erase(streamId) > 0;
+			const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
 
-			spdlog::error("failed to add MediaMTX input '{}': {}", qUtf8Printable(qname),
-				      qUtf8Printable(error));
-			emit inputError(qname, error);
-		} else {
-			m_inputs.insert_or_assign(streamId, std::make_pair(protocol, false));
-			++m_statusPollGeneration;
-			emit inputAdded(qname, publishUrl);
-			pollInputAvailability();
-		}
+			if (reply->error() != QNetworkReply::NoError || !isHttpSuccess(status)) {
+				const QString error = reply->error() != QNetworkReply::NoError
+							      ? reply->errorString()
+							      : QStringLiteral("HTTP %1").arg(status.toInt());
 
-		reply->deleteLater();
-	});
+				spdlog::error("failed to add MediaMTX input '{}': {}", qUtf8Printable(qname),
+					      qUtf8Printable(error));
+				if (stillWanted) {
+					emit inputError(qname, error);
+				}
+			} else if (!stillWanted) {
+				if (ready()) {
+					removeInput(streamId, protocol);
+				}
+			} else {
+				m_inputs.insert_or_assign(streamId, TrackedInput{protocol, mediaPath, false});
+				++m_statusPollGeneration;
+				updateStatusTimerState();
+				emit inputAdded(qname, publishUrl);
+				pollInputAvailability();
+			}
+
+			reply->deleteLater();
+		});
 }
 
 void MediamtxManager::removeInput(const std::string &name, const StreamProtocol protocol) {
 	const QString qname = QString::fromStdString(name);
 
 	std::erase_if(m_pendingInputs, [&name](const PendingInput &input) { return input.streamId == name; });
+	m_inFlightAdds.erase(name);
 	m_inputs.erase(name);
 	++m_statusPollGeneration;
+	updateStatusTimerState();
 
 	if (!running()) {
 		return;
@@ -352,13 +435,19 @@ void MediamtxManager::removeInput(const std::string &name, const StreamProtocol 
 
 	QNetworkRequest request(requestUrl);
 	request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+	request.setTransferTimeout(c_apiRequestTimeoutMs);
 
 	QNetworkReply *const reply = m_networkAccessManager->sendCustomRequest(request, "DELETE");
 
-	connect(reply, &QNetworkReply::finished, this, [this, reply, qname]() {
+	connect(reply, &QNetworkReply::finished, this, [this, reply, qname, process = m_processGeneration]() {
+		if (process != m_processGeneration) {
+			reply->deleteLater();
+			return;
+		}
+
 		const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
 
-		if (reply->error() != QNetworkReply::NoError || !status.isValid() || status.toInt() / 100 != 2) {
+		if (reply->error() != QNetworkReply::NoError || !isHttpSuccess(status)) {
 			const QString error = reply->error() != QNetworkReply::NoError
 						      ? reply->errorString()
 						      : QStringLiteral("HTTP %1").arg(status.toInt());
@@ -376,6 +465,7 @@ void MediamtxManager::removeInput(const std::string &name, const StreamProtocol 
 
 void MediamtxManager::pollInputAvailability() {
 	if (!ready() || m_inputs.empty()) {
+		updateStatusTimerState();
 		return;
 	}
 
@@ -387,17 +477,25 @@ void MediamtxManager::pollInputAvailability() {
 	m_statusPollPending = true;
 	m_statusPollDirty = false;
 	const uint64_t generation = m_statusPollGeneration;
-	QNetworkRequest request(
-		QUrl(QString("http://127.0.0.1:%1/v3/paths/list?itemsPerPage=1000").arg(m_config.mediaApiPort)));
+	QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:%1/v3/paths/list?itemsPerPage=%2")
+					     .arg(m_config.mediaApiPort)
+					     .arg(c_pathsListPageSize)));
 	request.setTransferTimeout(c_inputStatusTimeoutMs);
 	QNetworkReply *const reply = m_networkAccessManager->get(request);
 
-	connect(reply, &QNetworkReply::finished, this, [this, reply, generation]() {
+	connect(reply, &QNetworkReply::finished, this, [this, reply, generation, process = m_processGeneration]() {
+		if (process != m_processGeneration) {
+			reply->deleteLater();
+			return;
+		}
+
 		m_statusPollPending = false;
 		const bool recheck = m_statusPollDirty;
 		m_statusPollDirty = false;
 
-		if (reply->error() != QNetworkReply::NoError || generation != m_statusPollGeneration) {
+		const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
+		if (reply->error() != QNetworkReply::NoError || !isHttpSuccess(status) ||
+		    generation != m_statusPollGeneration) {
 			reply->deleteLater();
 			if (recheck) {
 				pollInputAvailability();
@@ -405,7 +503,18 @@ void MediamtxManager::pollInputAvailability() {
 			return;
 		}
 
-		const QJsonArray items = QJsonDocument::fromJson(reply->readAll()).object().value("items").toArray();
+		QJsonParseError parseError;
+		const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll(), &parseError);
+		reply->deleteLater();
+
+		if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+			if (recheck) {
+				pollInputAvailability();
+			}
+			return;
+		}
+
+		const QJsonArray items = doc.object().value("items").toArray();
 		std::map<QString, bool> availabilityByPath;
 
 		for (const QJsonValue itemValue : items) {
@@ -415,17 +524,15 @@ void MediamtxManager::pollInputAvailability() {
 
 		std::vector<std::pair<std::string, bool>> transitions;
 
-		for (const std::pair<const std::string, std::pair<StreamProtocol, bool>> &entry : m_inputs) {
-			const QString mediaPath = pathName(entry.first, entry.second.first);
-			const std::map<QString, bool>::const_iterator found = availabilityByPath.find(mediaPath);
+		for (const std::pair<const std::string, TrackedInput> &entry : m_inputs) {
+			const std::map<QString, bool>::const_iterator found =
+				availabilityByPath.find(entry.second.mediaPath);
 			const bool available = found != availabilityByPath.end() && found->second;
 
-			if (available != entry.second.second) {
+			if (available != entry.second.available) {
 				transitions.emplace_back(entry.first, available);
 			}
 		}
-
-		reply->deleteLater();
 
 		for (const std::pair<std::string, bool> &transition : transitions) {
 			setInputAvailability(transition.first, transition.second);

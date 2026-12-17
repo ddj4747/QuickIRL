@@ -7,7 +7,18 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SKIP_DIRS = {".git", ".deps", "build", "out", "node_modules"}
+SKIP_DIRS = {
+	".git",
+	".deps",
+	"build",
+	"build_macos",
+	"build_x64",
+	"build_x86_64",
+	"obs-portable",
+	"out",
+	"release",
+	"node_modules",
+}
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm"}
 
 

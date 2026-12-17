@@ -42,27 +42,27 @@ PartitionSettingsWidget::PartitionSettingsWidget(QWidget *parent, SourcePartitio
 	titleFont.setBold(true);
 	m_titleLabel->setFont(titleFont);
 
-	m_headerIconLabel->setFixedSize(16, 16);
+	m_headerIconLabel->setFixedSize(c_headerIconBoxSize, c_headerIconBoxSize);
 	m_headerIconLabel->setAlignment(Qt::AlignCenter);
 
 	QPalette badgePalette = m_rangeBadgeLabel->palette();
 	QColor mutedColor = badgePalette.color(QPalette::Text);
-	mutedColor.setAlpha(160);
+	mutedColor.setAlpha(c_mutedTextAlpha);
 	badgePalette.setColor(QPalette::WindowText, mutedColor);
 	m_rangeBadgeLabel->setPalette(badgePalette);
 
 	m_splitButton->setAutoRaise(true);
-	m_splitButton->setIconSize(QSize(14, 14));
-	m_splitButton->setFixedSize(24, 24);
+	m_splitButton->setIconSize(QSize(c_iconSize, c_iconSize));
+	m_splitButton->setFixedSize(c_actionButtonSize, c_actionButtonSize);
 	m_splitButton->setToolTip(QStringLiteral("Split this partition"));
 
 	m_removeButton->setAutoRaise(true);
-	m_removeButton->setIconSize(QSize(14, 14));
-	m_removeButton->setFixedSize(24, 24);
+	m_removeButton->setIconSize(QSize(c_iconSize, c_iconSize));
+	m_removeButton->setFixedSize(c_actionButtonSize, c_actionButtonSize);
 	m_removeButton->setToolTip(QStringLiteral("Remove partition"));
 
 	m_headerLayout->setContentsMargins(0, 0, 0, 0);
-	m_headerLayout->setSpacing(6);
+	m_headerLayout->setSpacing(c_headerSpacing);
 	m_headerLayout->addWidget(m_headerIconLabel);
 	m_headerLayout->addWidget(m_titleLabel);
 	m_headerLayout->addWidget(m_rangeBadgeLabel);
@@ -72,30 +72,30 @@ PartitionSettingsWidget::PartitionSettingsWidget(QWidget *parent, SourcePartitio
 
 	m_minValue->setSuffix(QStringLiteral(" kbps"));
 	m_maxValue->setSuffix(QStringLiteral(" kbps"));
-	m_minValue->setSingleStep(100);
-	m_maxValue->setSingleStep(100);
-	m_minValue->setMinimumWidth(110);
-	m_maxValue->setMinimumWidth(110);
+	m_minValue->setSingleStep(c_bitrateSpinStep);
+	m_maxValue->setSingleStep(c_bitrateSpinStep);
+	m_minValue->setMinimumWidth(c_bitrateSpinMinWidth);
+	m_maxValue->setMinimumWidth(c_bitrateSpinMinWidth);
 	m_minValue->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
 	m_maxValue->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
 
-	m_sceneBox->setIconSize(QSize(14, 14));
+	m_sceneBox->setIconSize(QSize(c_iconSize, c_iconSize));
 	m_sceneBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-	m_sceneBox->setMinimumWidth(140);
+	m_sceneBox->setMinimumWidth(c_sceneBoxMinWidth);
 
 	m_controlsLayout->setContentsMargins(0, 0, 0, 0);
-	m_controlsLayout->setSpacing(8);
+	m_controlsLayout->setSpacing(c_controlsSpacing);
 	m_controlsLayout->addWidget(m_minValueLabel);
 	m_controlsLayout->addWidget(m_minValue);
-	m_controlsLayout->addSpacing(4);
+	m_controlsLayout->addSpacing(c_smallSpacing);
 	m_controlsLayout->addWidget(m_maxValueLabel);
 	m_controlsLayout->addWidget(m_maxValue);
-	m_controlsLayout->addSpacing(8);
+	m_controlsLayout->addSpacing(c_controlsSpacing);
 	m_controlsLayout->addWidget(m_sceneBoxLabel);
 	m_controlsLayout->addWidget(m_sceneBox, 1);
 
-	m_mainLayout->setContentsMargins(12, 8, 10, 10);
-	m_mainLayout->setSpacing(8);
+	m_mainLayout->setContentsMargins(c_mainMarginLeft, c_mainMarginTop, c_mainMarginRight, c_mainMarginBottom);
+	m_mainLayout->setSpacing(c_controlsSpacing);
 	m_mainLayout->addLayout(m_headerLayout);
 	m_mainLayout->addLayout(m_controlsLayout);
 
@@ -145,15 +145,24 @@ void PartitionSettingsWidget::onFrontendEvent(const obs_frontend_event event, vo
 
 void PartitionSettingsWidget::refreshIcons() const {
 	const QIcon sceneIcon = obs_helpers::getIconFromPath(QStringLiteral("sources/scene.svg"));
-	m_headerIconLabel->setPixmap(sceneIcon.pixmap(14, 14));
+	m_headerIconLabel->setPixmap(sceneIcon.pixmap(c_iconSize, c_iconSize));
 	m_splitButton->setIcon(obs_helpers::getIconFromPath(QStringLiteral("plus.svg")));
 	m_removeButton->setIcon(obs_helpers::getIconFromPath(QStringLiteral("trash.svg")));
 
 	QPalette badgePalette = palette();
 	QColor mutedColor = badgePalette.color(QPalette::Text);
-	mutedColor.setAlpha(160);
+	mutedColor.setAlpha(c_mutedTextAlpha);
 	badgePalette.setColor(QPalette::WindowText, mutedColor);
 	m_rangeBadgeLabel->setPalette(badgePalette);
+}
+
+void PartitionSettingsWidget::setIndex(const int index) {
+	if (m_index == index) {
+		return;
+	}
+
+	m_index = index;
+	m_titleLabel->setText(QStringLiteral("Partition %1").arg(m_index + 1));
 }
 
 void PartitionSettingsWidget::updateValue(const int max) const {
@@ -184,7 +193,7 @@ void PartitionSettingsWidget::updateValue(const int max) const {
 	m_maxValue->setDisabled(m_index == count);
 
 	m_rangeBadgeLabel->setText(QStringLiteral("(%1 - %2 kbps)").arg(from).arg(to));
-	m_splitButton->setEnabled((to - from) >= 2);
+	m_splitButton->setEnabled((to - from) >= c_minSplittableRange);
 	m_removeButton->setEnabled(count > 0);
 }
 
@@ -234,19 +243,19 @@ void PartitionSettingsWidget::paintEvent(QPaintEvent *event) {
 	painter.setRenderHint(QPainter::Antialiasing, true);
 
 	const QColor highlight = palette().color(QPalette::Highlight);
-	const QRectF cardRect = QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0);
+	const QRectF cardRect = QRectF(rect()).adjusted(c_cardInset, c_cardInset, -c_cardInset, -c_cardInset);
 
 	QPainterPath clipPath;
-	clipPath.addRoundedRect(cardRect, 4.0, 4.0);
+	clipPath.addRoundedRect(cardRect, c_cardBorderRadius, c_cardBorderRadius);
 
 	painter.save();
 	painter.setClipPath(clipPath);
-	painter.fillRect(QRectF(cardRect.left(), cardRect.top(), 3.0, cardRect.height()), highlight);
+	painter.fillRect(QRectF(cardRect.left(), cardRect.top(), c_accentStripWidth, cardRect.height()), highlight);
 	painter.restore();
 
-	painter.setPen(QPen(highlight, 1.5));
+	painter.setPen(QPen(highlight, c_highlightPenWidth));
 	painter.setBrush(Qt::NoBrush);
-	painter.drawRoundedRect(cardRect, 4.0, 4.0);
+	painter.drawRoundedRect(cardRect, c_cardBorderRadius, c_cardBorderRadius);
 }
 
 void PartitionSettingsWidget::onValueChanged() const {

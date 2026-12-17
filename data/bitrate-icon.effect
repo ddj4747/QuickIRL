@@ -33,7 +33,7 @@ float4 PSIcon(VertInOut vert_in) : TARGET
 {
     float center = sample_alpha(vert_in.uv);
     float spread = center;
-    if (outline_radius > 0.0) {
+    if (outline_radius > 0.0 && center < 0.999) {
         float2 radius = pixel_size * outline_radius;
         float2 diagonal = radius * 0.7071;
         float2 half_radius = radius * 0.5;

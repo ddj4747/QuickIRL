@@ -40,7 +40,7 @@ SourcePartitionSelector::SourcePartitionSelector(QWidget *parent, const int minV
 	m_layout->setSpacing(0);
 	m_layout->addWidget(m_slider);
 
-	const int sliderHint = std::max(m_slider->sizeHint().height(), 22);
+	const int sliderHint = std::max(m_slider->sizeHint().height(), MIN_SLIDER_HEIGHT);
 	setMinimumHeight(BAR_HEIGHT + BAR_SLIDER_GAP + sliderHint + SCALE_HEIGHT);
 	setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
@@ -129,7 +129,7 @@ void SourcePartitionSelector::addSplitInPartition(const int partitionIndex) {
 	const int from = (clampedIndex == 0) ? m_slider->getMinValue() : values.at(clampedIndex - 1);
 	const int to = (clampedIndex == values.count()) ? m_slider->getMaxValue() : values.at(clampedIndex);
 
-	if (to - from < 2) {
+	if (to - from < MIN_SPLIT_SPAN) {
 		return;
 	}
 
@@ -182,37 +182,37 @@ void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 	const QColor textColor = pal.color(QPalette::Text);
 
 	QColor mutedText = textColor;
-	mutedText.setAlpha(165);
+	mutedText.setAlpha(MUTED_TEXT_ALPHA);
 
 	QColor hatchEven = highlight;
-	hatchEven.setAlpha(42);
+	hatchEven.setAlpha(HATCH_EVEN_ALPHA);
 	QColor hatchOdd = textColor;
-	hatchOdd.setAlpha(26);
+	hatchOdd.setAlpha(HATCH_ODD_ALPHA);
 	QColor hatchSelected = highlight;
-	hatchSelected.setAlpha(90);
+	hatchSelected.setAlpha(HATCH_SELECTED_ALPHA);
 
 	QColor fillEven = highlight;
-	fillEven.setAlpha(14);
+	fillEven.setAlpha(FILL_EVEN_ALPHA);
 	QColor fillOdd = textColor;
-	fillOdd.setAlpha(8);
+	fillOdd.setAlpha(FILL_ODD_ALPHA);
 	QColor fillHovered = highlight;
-	fillHovered.setAlpha(26);
+	fillHovered.setAlpha(FILL_HOVERED_ALPHA);
 	QColor fillSelected = highlight;
-	fillSelected.setAlpha(46);
+	fillSelected.setAlpha(FILL_SELECTED_ALPHA);
 
 	QColor dimOverlay = baseColor;
-	dimOverlay.setAlpha(80);
+	dimOverlay.setAlpha(DIM_OVERLAY_ALPHA);
 
-	const QBrush hatchBrushEven = makeDiagHatchBrush(hatchEven, 1, 8);
-	const QBrush hatchBrushOdd = makeDiagHatchBrush(hatchOdd, 1, 8);
-	const QBrush hatchBrushSelected = makeDiagHatchBrush(hatchSelected, 1, 8);
+	const QBrush hatchBrushEven = makeDiagHatchBrush(hatchEven, HATCH_LINE_WIDTH, HATCH_SPACING);
+	const QBrush hatchBrushOdd = makeDiagHatchBrush(hatchOdd, HATCH_LINE_WIDTH, HATCH_SPACING);
+	const QBrush hatchBrushSelected = makeDiagHatchBrush(hatchSelected, HATCH_LINE_WIDTH, HATCH_SPACING);
 
 	const QRect bar = barRect();
-	const QRectF barF = QRectF(bar).adjusted(0.5, 0.5, -0.5, -0.5);
-	constexpr qreal kRadius = 4.0;
+	const QRectF barF =
+		QRectF(bar).adjusted(BAR_BORDER_INSET, BAR_BORDER_INSET, -BAR_BORDER_INSET, -BAR_BORDER_INSET);
 
 	QPainterPath clipPath;
-	clipPath.addRoundedRect(barF, kRadius, kRadius);
+	clipPath.addRoundedRect(barF, BAR_CORNER_RADIUS, BAR_CORNER_RADIUS);
 
 	painter.save();
 	painter.setClipPath(clipPath);
@@ -223,12 +223,12 @@ void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 	const bool hasSelection = m_highlightedPartition >= 0 && m_highlightedPartition < partitionCount;
 
 	QFont titleFont = font();
-	titleFont.setPointSizeF(std::max(8.0, titleFont.pointSizeF()));
+	titleFont.setPointSizeF(std::max(MIN_TITLE_FONT_PT, titleFont.pointSizeF()));
 	QFont selectedTitleFont = titleFont;
 	selectedTitleFont.setBold(true);
 
 	QFont subFont = font();
-	subFont.setPointSizeF(std::max(7.5, subFont.pointSizeF() - 1.0));
+	subFont.setPointSizeF(std::max(MIN_SUB_FONT_PT, subFont.pointSizeF() - SUB_FONT_SIZE_DELTA));
 
 	int selectedX = 0;
 	int selectedW = 0;
@@ -266,14 +266,12 @@ void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 			painter.fillRect(segRect, dimOverlay);
 		}
 
-		// Segment divider line
 		if (i > 0) {
 			painter.setPen(QPen(borderColor, 1));
 			painter.drawLine(prevX, bar.top(), prevX, bar.bottom());
 		}
 
-		// Draw segment label & range if there's enough space
-		if (w >= 26) {
+		if (w >= MIN_SEGMENT_LABEL_WIDTH) {
 			const int fromVal = (i == 0) ? m_slider->getMinValue() : values.at(i - 1);
 			const int toVal = (i == values.count()) ? m_slider->getMaxValue() : values.at(i);
 
@@ -281,9 +279,10 @@ void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 							  ? m_partitionScenes.at(i)
 							  : QStringLiteral("Partition %1").arg(i + 1);
 
-			const QRect contentRect = segRect.adjusted(6, 6, -6, -6);
+			const QRect contentRect = segRect.adjusted(SEGMENT_CONTENT_PADDING, SEGMENT_CONTENT_PADDING,
+								   -SEGMENT_CONTENT_PADDING, -SEGMENT_CONTENT_PADDING);
 
-			if (contentRect.width() >= 52) {
+			if (contentRect.width() >= MIN_FULL_LABEL_WIDTH) {
 				const QFont &useTitleFont = selected ? selectedTitleFont : titleFont;
 				painter.setFont(useTitleFont);
 				const QFontMetrics titleFm(useTitleFont);
@@ -291,30 +290,30 @@ void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 				const int titleLineH = titleFm.height();
 				const QFontMetrics subFm(subFont);
 				const int subLineH = subFm.height();
-				const int totalH = titleLineH + 2 + subLineH;
+				const int totalH = titleLineH + LABEL_LINE_SPACING + subLineH;
 				const int startY = contentRect.center().y() - totalH / 2;
 
-				constexpr int kIconSize = 12;
-				constexpr int kIconGap = 4;
-				const bool showIcon = !m_sceneIcon.isNull() && contentRect.width() >= 76;
+				const bool showIcon = !m_sceneIcon.isNull() &&
+						      contentRect.width() >= MIN_ICON_LABEL_WIDTH;
 
-				const int textAvailW = showIcon ? (contentRect.width() - kIconSize - kIconGap)
-								: contentRect.width();
+				const int textAvailW =
+					showIcon ? (contentRect.width() - SCENE_ICON_SIZE - SCENE_ICON_GAP)
+						 : contentRect.width();
 				const QString elidedTitle =
 					titleFm.elidedText(sceneName, Qt::ElideRight, std::max(0, textAvailW));
 				const int drawnTextW = titleFm.horizontalAdvance(elidedTitle);
-				const int rowTotalW = drawnTextW + (showIcon ? (kIconSize + kIconGap) : 0);
+				const int rowTotalW = drawnTextW + (showIcon ? (SCENE_ICON_SIZE + SCENE_ICON_GAP) : 0);
 				int curX = contentRect.center().x() - rowTotalW / 2;
 
 				if (showIcon) {
-					const QRect iconRect(curX, startY + (titleLineH - kIconSize) / 2, kIconSize,
-							     kIconSize);
+					const QRect iconRect(curX, startY + (titleLineH - SCENE_ICON_SIZE) / 2,
+							     SCENE_ICON_SIZE, SCENE_ICON_SIZE);
 					m_sceneIcon.paint(&painter, iconRect, Qt::AlignCenter, QIcon::Normal);
-					curX += kIconSize + kIconGap;
+					curX += SCENE_ICON_SIZE + SCENE_ICON_GAP;
 				}
 
 				painter.setPen(textColor);
-				painter.drawText(QRect(curX, startY, drawnTextW + 2, titleLineH),
+				painter.drawText(QRect(curX, startY, drawnTextW + TEXT_WIDTH_PADDING, titleLineH),
 						 Qt::AlignVCenter | Qt::AlignLeft, elidedTitle);
 
 				painter.setFont(subFont);
@@ -322,8 +321,8 @@ void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 				const QString rangeText = QStringLiteral("%1 - %2 kbps").arg(fromVal).arg(toVal);
 				const QString elidedRange =
 					subFm.elidedText(rangeText, Qt::ElideRight, contentRect.width());
-				painter.drawText(QRect(contentRect.left(), startY + titleLineH + 2, contentRect.width(),
-						       subLineH),
+				painter.drawText(QRect(contentRect.left(), startY + titleLineH + LABEL_LINE_SPACING,
+						       contentRect.width(), subLineH),
 						 Qt::AlignHCenter | Qt::AlignVCenter, elidedRange);
 			} else {
 				painter.setFont(selected ? selectedTitleFont : titleFont);
@@ -335,25 +334,23 @@ void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 		prevX = x;
 	}
 
-	// Highlight selected segment border + bottom accent strip
 	if (hasSelection && selectedW > 0) {
-		painter.setPen(QPen(highlight, 2));
+		painter.setPen(QPen(highlight, SELECTED_BORDER_WIDTH));
 		painter.setBrush(Qt::NoBrush);
 		painter.drawRect(QRect(selectedX, bar.top(), selectedW, bar.height()).adjusted(1, 1, -1, -1));
-		painter.fillRect(selectedX, bar.bottom() - 2, selectedW, 3, highlight);
+		painter.fillRect(selectedX, bar.bottom() - SELECTED_ACCENT_HEIGHT + 1, selectedW,
+				 SELECTED_ACCENT_HEIGHT, highlight);
 	}
 
 	painter.restore();
 
-	// Outer crisp rounded border (matching OBS native frames)
 	painter.setPen(QPen(borderColor, 1));
 	painter.setBrush(Qt::NoBrush);
-	painter.drawRoundedRect(barF, kRadius, kRadius);
+	painter.drawRoundedRect(barF, BAR_CORNER_RADIUS, BAR_CORNER_RADIUS);
 
-	// Scale labels below the slider
-	const int scaleTop = m_slider->geometry().bottom() + 2;
+	const int scaleTop = m_slider->geometry().bottom() + SCALE_TOP_GAP;
 	const int scaleH = std::max(0, height() - scaleTop);
-	if (scaleH >= 10) {
+	if (scaleH >= MIN_SCALE_HEIGHT) {
 		painter.setFont(subFont);
 		painter.setPen(mutedText);
 		const QFontMetrics fm(subFont);
@@ -364,15 +361,15 @@ void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 		const int minLabelW = fm.horizontalAdvance(minLabel);
 		const int maxLabelW = fm.horizontalAdvance(maxLabel);
 
-		const QRect minRect(0, scaleTop, minLabelW + 2, scaleH);
-		const QRect maxRect(width() - maxLabelW - 2, scaleTop, maxLabelW + 2, scaleH);
+		const QRect minRect(0, scaleTop, minLabelW + TEXT_WIDTH_PADDING, scaleH);
+		const QRect maxRect(width() - maxLabelW - TEXT_WIDTH_PADDING, scaleTop, maxLabelW + TEXT_WIDTH_PADDING,
+				    scaleH);
 
 		painter.drawText(minRect, Qt::AlignLeft | Qt::AlignVCenter, minLabel);
 		painter.drawText(maxRect, Qt::AlignRight | Qt::AlignVCenter, maxLabel);
 
-		// Draw split handle value labels with collision avoidance
-		int lastDrawnRight = minRect.right() + 8;
-		const int maxAllowedRight = maxRect.left() - 8;
+		int lastDrawnRight = minRect.right() + SCALE_LABEL_GAP;
+		const int maxAllowedRight = maxRect.left() - SCALE_LABEL_GAP;
 
 		painter.setPen(textColor);
 		for (int i = 0; i < values.count(); ++i) {
@@ -384,8 +381,9 @@ void SourcePartitionSelector::paintEvent(QPaintEvent *) {
 			const int right = left + labelW;
 
 			if (left >= lastDrawnRight && right <= maxAllowedRight) {
-				painter.drawText(QRect(left, scaleTop, labelW + 2, scaleH), Qt::AlignCenter, label);
-				lastDrawnRight = right + 8;
+				painter.drawText(QRect(left, scaleTop, labelW + TEXT_WIDTH_PADDING, scaleH),
+						 Qt::AlignCenter, label);
+				lastDrawnRight = right + SCALE_LABEL_GAP;
 			}
 		}
 	}

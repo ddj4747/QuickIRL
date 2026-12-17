@@ -12,6 +12,7 @@
 #include <QFuture>
 #include <QFutureWatcher>
 #include <QStringList>
+#include <QThreadPool>
 #include <QTimer>
 
 #include <miniupnpc/miniupnpc.h>
@@ -79,26 +80,45 @@ private:
 	static constexpr std::chrono::seconds MAX_RENEW_INTERVAL = std::chrono::seconds(43200);
 	static constexpr std::chrono::seconds RETRY_MIN_INTERVAL = std::chrono::seconds(2);
 	static constexpr std::chrono::seconds RETRY_MAX_INTERVAL = std::chrono::seconds(30);
+	static constexpr std::chrono::seconds NETWORK_POLL_INTERVAL = std::chrono::seconds(10);
+	static constexpr uint16_t DEFAULT_PORT = 5000;
+	static constexpr int MAX_UDP_PORT_BIND_ATTEMPTS = 32;
+	static constexpr size_t UPNP_IP_BUFFER_SIZE = 40;
+	static constexpr size_t UPNP_PORT_BUFFER_SIZE = 16;
+	static constexpr size_t UPNP_DESC_BUFFER_SIZE = 80;
+	static constexpr size_t UPNP_ENABLED_BUFFER_SIZE = 16;
+	static constexpr size_t UPNP_LEASE_BUFFER_SIZE = 32;
+	static constexpr size_t UPNP_LAN_ADDRESS_BUFFER_SIZE = 64;
+	static constexpr int DECIMAL_BASE = 10;
+	static constexpr uint64_t LEASE_RENEW_RATIO_NUM = 3;
+	static constexpr uint64_t LEASE_RENEW_RATIO_DEN = 4;
+	static constexpr int UPNP_DISCOVERY_DELAY_MS = 2000;
+	static constexpr unsigned char UPNP_DISCOVERY_TTL = 2;
+	static constexpr int UPNP_VALID_IGD_STATUS = 1;
 
 	static std::mutex s_reservedPortsMutex;
 	static std::set<uint16_t> s_reservedPorts;
 	static bool udpPortFree(uint16_t port);
 	static std::mutex s_availabilityMutex;
+	static std::mutex s_discoveryMutex;
 	static std::condition_variable s_availabilityCondition;
 	static std::atomic<bool> s_forwardingAvailable;
 	static std::atomic<bool> s_localNetworkBlocked;
 	static bool s_initialAvailabilityChecked;
+	static bool s_availabilityCheckInFlight;
 	static size_t s_instanceCount;
 	static uint64_t s_networkGeneration;
 	static std::optional<GatewayInfo> s_cachedGateway;
 
+	uint16_t m_portNumber{0};
 	std::string m_port;
 	std::string m_protocol;
-	std::atomic<bool> m_forwarded{};
-	std::atomic<bool> m_forwardInProgress{};
+	std::atomic<bool> m_forwarded{false};
+	std::atomic<bool> m_forwardInProgress{false};
+	std::atomic<uint64_t> m_forwardGeneration{0};
 	QStringList m_networkInterfaces;
 
-	QFuture<void> m_forwardFuture;
+	QThreadPool m_upnpPool;
 	QFuture<void> m_leaseRenewFuture;
 	QList<QFutureWatcher<void> *> m_availabilityWatchers;
 	QTimer *m_timer;
@@ -106,7 +126,7 @@ private:
 	QTimer *m_availabilityRetryTimer;
 	std::chrono::seconds m_availabilityRetryDelay{RETRY_MIN_INTERVAL};
 
-	// UPnP
+	mutable std::mutex m_stateMutex;
 	GatewayInfo m_gateway;
 	std::string m_publicAddress;
 	uint32_t m_leaseDurationSec{0};

@@ -5,17 +5,22 @@
 
 #include <QIcon>
 #include <QImage>
-#include <QListWidgetItem>
-#include <mutex>
+#include <QUrl>
+#include <QWidget>
+#include <cstring>
 #include <ranges>
+#include <stdexcept>
 
 #include <plugin-support.h>
-#include <QUrl>
 
-namespace obs_helpers {
+std::vector<std::pair<uint64_t, std::function<void(calldata_t *cd)>>> obs_helpers::s_callbacks;
+uint64_t obs_helpers::s_currentId = 1;
+bool obs_helpers::s_signalsConnected = false;
+std::mutex obs_helpers::s_callbacksMutex;
+std::mutex obs_helpers::s_signalRegistrationMutex;
 
-QString makeLarixLink(const QString &name, const QString &url, const QString &streamId, const int latencyMs,
-		      const int keyframeIntervalSec, const QString &scheme) {
+QString obs_helpers::makeLarixLink(const QString &name, const QString &url, const QString &streamId,
+				   const int latencyMs, const int keyframeIntervalSec, const QString &scheme) {
 	const QString encodedName = QUrl::toPercentEncoding(name);
 	const QString encodedUrl = QUrl::toPercentEncoding(url);
 	QString link =
@@ -34,29 +39,34 @@ QString makeLarixLink(const QString &name, const QString &url, const QString &st
 	return link;
 }
 
-QPixmap getQrFromURL(const QString &url, qrcodegen::QrCode::Ecc errCorrection) {
+QPixmap obs_helpers::getQrFromURL(const QString &url, qrcodegen::QrCode::Ecc errCorrection) {
 	const QByteArray utf8 = url.toUtf8();
-	const qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText(utf8.constData(), errCorrection);
+	try {
+		const qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText(utf8.constData(), errCorrection);
 
-	const int qrSize = qr.getSize();
-	constexpr int border = 4;
-	const int totalSize = qrSize + (border * 2);
+		const int qrSize = qr.getSize();
+		const int totalSize = qrSize + (c_qrBorderModules * 2);
 
-	QImage img(totalSize, totalSize, QImage::Format_RGB32);
-	img.fill(Qt::white);
+		QImage img(totalSize, totalSize, QImage::Format_Grayscale8);
+		img.fill(c_qrWhitePixel);
 
-	for (int y = 0; y < qrSize; y++) {
-		for (int x = 0; x < qrSize; x++) {
-			if (qr.getModule(x, y)) {
-				img.setPixel(x + border, y + border, qRgb(0, 0, 0));
+		for (int y = 0; y < qrSize; y++) {
+			uint8_t *row = img.scanLine(y + c_qrBorderModules) + c_qrBorderModules;
+			for (int x = 0; x < qrSize; x++) {
+				if (qr.getModule(x, y)) {
+					row[x] = c_qrBlackPixel;
+				}
 			}
 		}
-	}
 
-	return QPixmap::fromImage(img);
+		return QPixmap::fromImage(img);
+	} catch (const std::exception &e) {
+		obs_log(LOG_WARNING, "Failed to encode QR code: %s", e.what());
+		return {};
+	}
 }
 
-QIcon getIconFromSource(const obs_source *source) {
+QIcon obs_helpers::getIconFromSource(const obs_source *source) {
 	if (!source) {
 		return {};
 	}
@@ -107,25 +117,27 @@ QIcon getIconFromSource(const obs_source *source) {
 	}
 }
 
-QIcon getIconFromPath(const QString &path) {
+QIcon obs_helpers::getIconFromPath(const QString &path) {
 	const bool darkTheme = obs_frontend_is_theme_dark();
 	const QString resource = QString("theme:%1/%2").arg(darkTheme ? "Dark" : "Light").arg(path);
 	return QIcon(resource);
 }
 
-std::vector<std::pair<uint64_t, std::function<void(calldata_t *cd)>>> s_callbacks;
-uint64_t s_currentId = 1;
-std::mutex s_callbacksMutex;
-std::mutex s_signalRegistrationMutex;
-
-void onSourceListChange(void *, calldata_t *cd) {
-	std::lock_guard<std::mutex> lock(s_callbacksMutex);
-	for (const auto &callback : s_callbacks | std::views::values) {
+void obs_helpers::onSourceListChange(void *, calldata_t *cd) {
+	std::vector<std::function<void(calldata_t *)>> snapshot;
+	{
+		std::lock_guard<std::mutex> lock(s_callbacksMutex);
+		snapshot.reserve(s_callbacks.size());
+		for (const auto &callback : s_callbacks | std::views::values) {
+			snapshot.push_back(callback);
+		}
+	}
+	for (const auto &callback : snapshot) {
 		callback(cd);
 	}
 }
 
-void disconnectSourceEditSignals(const uint64_t id) {
+void obs_helpers::disconnectSourceEditSignals(const uint64_t id) {
 	if (id == 0) {
 		return;
 	}
@@ -154,40 +166,42 @@ void disconnectSourceEditSignals(const uint64_t id) {
 		disconnectSignals = s_callbacks.empty();
 	}
 
-	if (disconnectSignals) {
+	if (disconnectSignals && s_signalsConnected) {
 		signal_handler_t *handler = obs_get_signal_handler();
 		if (!handler) {
+			s_signalsConnected = false;
 			return;
 		}
 
 		signal_handler_disconnect(handler, "source_create", onSourceListChange, nullptr);
 		signal_handler_disconnect(handler, "source_destroy", onSourceListChange, nullptr);
 		signal_handler_disconnect(handler, "source_rename", onSourceListChange, nullptr);
+		s_signalsConnected = false;
 	}
 }
 
-uint64_t connectSourceEditSignals(std::function<void(calldata_t *cd)> callback) {
+uint64_t obs_helpers::connectSourceEditSignals(std::function<void(calldata_t *cd)> callback) {
 	std::lock_guard<std::mutex> registrationLock(s_signalRegistrationMutex);
 	uint64_t id;
-	bool connectSignals;
 
 	{
 		std::lock_guard<std::mutex> lock(s_callbacksMutex);
 		id = s_currentId++;
 		s_callbacks.emplace_back(id, std::move(callback));
-		connectSignals = s_callbacks.size() == 1;
 	}
 
-	if (connectSignals) {
+	if (!s_signalsConnected) {
 		signal_handler_t *handler = obs_get_signal_handler();
-		assert(handler);
+		if (!handler) {
+			obs_log(LOG_WARNING, "obs_get_signal_handler returned null; source edit signals not connected");
+			return id;
+		}
 
 		signal_handler_connect(handler, "source_create", onSourceListChange, nullptr);
 		signal_handler_connect(handler, "source_destroy", onSourceListChange, nullptr);
 		signal_handler_connect(handler, "source_rename", onSourceListChange, nullptr);
+		s_signalsConnected = true;
 	}
 
 	return id;
 }
-
-} // namespace obs_helpers

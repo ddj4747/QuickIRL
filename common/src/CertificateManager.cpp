@@ -1,6 +1,7 @@
 #include <CertificateManager.h>
+#include <Logger.h>
 
-#include <cstdio>
+#include <cerrno>
 
 #include <openssl/bn.h>
 #include <openssl/err.h>
@@ -31,7 +32,7 @@ std::string CertificateManager::openSSLError() {
 		return "unknown OpenSSL error";
 	}
 
-	char buffer[256];
+	char buffer[OPENSSL_ERROR_BUFFER_SIZE];
 	ERR_error_string_n(error, buffer, sizeof(buffer));
 	return buffer;
 }
@@ -41,11 +42,21 @@ std::string CertificateManager::displayPath(const std::filesystem::path &path) {
 	return {reinterpret_cast<const char *>(utf8.data()), utf8.size()};
 }
 
+bool CertificateManager::readFileBytes(const std::filesystem::path &path, std::string &out) {
+	std::ifstream file(path, std::ios::binary);
+	if (!file) {
+		return false;
+	}
+
+	out.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+	return true;
+}
+
 bool CertificateManager::writeBioToFile(BIO *bio, const std::filesystem::path &path, const bool privateKey) {
 	char *data = nullptr;
 	const long size = BIO_get_mem_data(bio, &data);
 	if (size < 0 || (size > 0 && !data)) {
-		std::fprintf(stderr, "CertificateManager: failed to read PEM buffer (%s)", openSSLError().c_str());
+		Logger::error("CertificateManager: failed to read PEM buffer ({})", openSSLError());
 		return false;
 	}
 
@@ -54,62 +65,111 @@ bool CertificateManager::writeBioToFile(BIO *bio, const std::filesystem::path &p
 		std::filesystem::create_directories(path.parent_path(), error);
 	}
 	if (error) {
-		std::fprintf(stderr, "CertificateManager: failed to create directory for '%s' (%s)",
-			     displayPath(path).c_str(), error.message().c_str());
+		Logger::error("CertificateManager: failed to create directory for '{}' ({})", displayPath(path),
+			      error.message());
 		return false;
 	}
 
 #ifndef _WIN32
-	if (privateKey) {
-		const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
-		if (fd < 0) {
+	const mode_t mode = static_cast<mode_t>(privateKey ? PRIVATE_KEY_FILE_MODE : CERTIFICATE_FILE_MODE);
+	const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, mode);
+	if (fd < 0) {
+		Logger::error("CertificateManager: failed to open '{}' for writing", displayPath(path));
+		return false;
+	}
+
+	long written = 0;
+	while (written < size) {
+		const ssize_t count = write(fd, data + written, static_cast<size_t>(size - written));
+		if (count < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			close(fd);
+			return false;
+		}
+		if (count == 0) {
+			close(fd);
 			return false;
 		}
 
-		long written = 0;
-		while (written < size) {
-			const ssize_t count = write(fd, data + written, static_cast<size_t>(size - written));
-
-			if (count <= 0) {
-				close(fd);
-				return false;
-			}
-
-			written += count;
-		}
-
-		return close(fd) == 0;
+		written += count;
 	}
-#endif
+
+	if (fsync(fd) != 0) {
+		close(fd);
+		return false;
+	}
+
+	return close(fd) == 0;
+#else
+	(void)privateKey;
 	std::ofstream file(path, std::ios::binary | std::ios::trunc);
 	if (!file) {
-		std::fprintf(stderr, "CertificateManager: failed to open '%s' for writing", displayPath(path).c_str());
+		Logger::error("CertificateManager: failed to open '{}' for writing", displayPath(path));
 		return false;
 	}
 
 	file.write(data, size);
+	file.flush();
 	file.close();
 	if (!file) {
-		std::fprintf(stderr, "CertificateManager: failed to write '%s'", displayPath(path).c_str());
+		Logger::error("CertificateManager: failed to write '{}'", displayPath(path));
 		return false;
 	}
 
 	return true;
+#endif
 }
 
 CertificateManager::X509Ptr CertificateManager::readCertificate(const std::filesystem::path &path) {
-	std::ifstream file(path, std::ios::binary);
-	if (!file) {
+	std::string contents;
+	if (!readFileBytes(path, contents)) {
 		return {nullptr, X509_free};
 	}
 
-	const std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 	const BioPtr bio(BIO_new_mem_buf(contents.data(), static_cast<int>(contents.size())), BIO_free);
 	if (!bio) {
+		ERR_clear_error();
 		return {nullptr, X509_free};
 	}
 
-	return {PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr), X509_free};
+	X509Ptr cert(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr), X509_free);
+	if (!cert) {
+		ERR_clear_error();
+	}
+	return cert;
+}
+
+CertificateManager::EvpPkeyPtr CertificateManager::readPrivateKey(const std::filesystem::path &path) {
+	std::string contents;
+	if (!readFileBytes(path, contents)) {
+		return {nullptr, EVP_PKEY_free};
+	}
+
+	const BioPtr bio(BIO_new_mem_buf(contents.data(), static_cast<int>(contents.size())), BIO_free);
+	if (!bio) {
+		ERR_clear_error();
+		return {nullptr, EVP_PKEY_free};
+	}
+
+	EvpPkeyPtr key(PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+	if (!key) {
+		ERR_clear_error();
+	}
+	return key;
+}
+
+bool CertificateManager::isCertificateTimeValid(const X509 *certificate) {
+	if (!certificate) {
+		return false;
+	}
+
+	const time_t now = time(nullptr);
+	const int notBefore = ASN1_TIME_cmp_time_t(X509_get0_notBefore(certificate), now);
+	const int notAfter =
+		ASN1_TIME_cmp_time_t(X509_get0_notAfter(certificate), now + CERTIFICATE_MINIMAL_TIME_LEFT_SECONDS);
+	return (notBefore == -1 || notBefore == 0) && notAfter == 1;
 }
 
 bool CertificateManager::setRandomSerialNumber(X509 *certificate) {
@@ -134,48 +194,54 @@ bool CertificateManager::setSubjectAndIssuer(X509 *certificate) {
 	       X509_set_issuer_name(certificate, name.get()) == 1;
 }
 
-bool CertificateManager::addCaBasicConstraints(X509 *certificate) {
+bool CertificateManager::addExtensions(X509 *certificate) {
 	X509V3_CTX context;
 	X509V3_set_ctx_nodb(&context);
 	X509V3_set_ctx(&context, certificate, certificate, nullptr, nullptr, 0);
 
-	X509_EXTENSION *extension = X509V3_EXT_conf_nid(nullptr, &context, NID_basic_constraints, "critical,CA:TRUE");
-	const bool added = extension && X509_add_ext(certificate, extension, -1) == 1;
-	X509_EXTENSION_free(extension);
-	return added;
+	auto addExt = [&](const int nid, const char *value) {
+		X509_EXTENSION *ext = X509V3_EXT_conf_nid(nullptr, &context, nid, value);
+		const bool added = ext && X509_add_ext(certificate, ext, -1) == 1;
+		X509_EXTENSION_free(ext);
+		return added;
+	};
+
+	return addExt(NID_basic_constraints, "critical,CA:FALSE") &&
+	       addExt(NID_key_usage, "critical,digitalSignature,keyEncipherment") &&
+	       addExt(NID_ext_key_usage, "serverAuth") &&
+	       addExt(NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1,IP:::1");
 }
 
 std::string CertificateManager::toHex(const unsigned char *data, const unsigned int length) {
 	std::ostringstream stream;
 	stream << std::hex << std::setfill('0');
 	for (unsigned int i = 0; i < length; ++i) {
-		stream << std::setw(2) << static_cast<int>(data[i]);
+		stream << std::setw(HEX_BYTE_WIDTH) << static_cast<int>(data[i]);
 	}
 	return stream.str();
 }
 
-bool CertificateManager::generateCertificate(const std::filesystem::path &privateKeyPath,
-					     const std::filesystem::path &certificatePath) {
-	std::lock_guard lock(s_mutex);
-
+bool CertificateManager::generateCertificateLocked(const std::filesystem::path &privateKeyPath,
+						   const std::filesystem::path &certificatePath) {
 	const EvpPkeyPtr privateKey(EVP_EC_gen("P-256"), EVP_PKEY_free);
 	if (!privateKey) {
-		std::fprintf(stderr, "CertificateManager: failed to generate EC key (%s)", openSSLError().c_str());
+		Logger::error("CertificateManager: failed to generate EC key ({})", openSSLError());
 		return false;
 	}
 
 	const X509Ptr certificate(X509_new(), X509_free);
 	if (!certificate || X509_set_version(certificate.get(), X509_VERSION_3) != 1 ||
-	    !setRandomSerialNumber(certificate.get()) || !X509_gmtime_adj(X509_getm_notBefore(certificate.get()), 0) ||
+	    !setRandomSerialNumber(certificate.get()) ||
+	    !X509_gmtime_adj(X509_getm_notBefore(certificate.get()), -CERTIFICATE_CLOCK_SKEW_SECONDS) ||
 	    !X509_gmtime_adj(X509_getm_notAfter(certificate.get()), CERTIFICATE_LIFETIME_SECONDS) ||
 	    X509_set_pubkey(certificate.get(), privateKey.get()) != 1 || !setSubjectAndIssuer(certificate.get()) ||
-	    !addCaBasicConstraints(certificate.get())) {
-		std::fprintf(stderr, "CertificateManager: failed to build certificate (%s)", openSSLError().c_str());
+	    !addExtensions(certificate.get())) {
+		Logger::error("CertificateManager: failed to build certificate ({})", openSSLError());
 		return false;
 	}
 
 	if (X509_sign(certificate.get(), privateKey.get(), EVP_sha256()) <= 0) {
-		std::fprintf(stderr, "CertificateManager: failed to sign certificate (%s)", openSSLError().c_str());
+		Logger::error("CertificateManager: failed to sign certificate ({})", openSSLError());
 		return false;
 	}
 
@@ -184,12 +250,13 @@ bool CertificateManager::generateCertificate(const std::filesystem::path &privat
 	if (!keyBio || !certificateBio ||
 	    PEM_write_bio_PrivateKey(keyBio.get(), privateKey.get(), nullptr, nullptr, 0, nullptr, nullptr) != 1 ||
 	    PEM_write_bio_X509(certificateBio.get(), certificate.get()) != 1) {
-		std::fprintf(stderr, "CertificateManager: failed to encode PEM (%s)", openSSLError().c_str());
+		Logger::error("CertificateManager: failed to encode PEM ({})", openSSLError());
 		return false;
 	}
 
-	unsigned char random[16];
+	unsigned char random[TEMP_SUFFIX_RANDOM_BYTES];
 	if (RAND_bytes(random, sizeof(random)) != 1) {
+		ERR_clear_error();
 		return false;
 	}
 
@@ -198,23 +265,22 @@ bool CertificateManager::generateCertificate(const std::filesystem::path &privat
 	std::filesystem::path temporaryCertificate = certificatePath;
 	temporaryKey += suffix;
 	temporaryCertificate += suffix;
+
 	const bool written = writeBioToFile(keyBio.get(), temporaryKey, true) &&
 			     writeBioToFile(certificateBio.get(), temporaryCertificate);
 	bool replaced = false;
 
 	if (written) {
 #ifdef _WIN32
-		replaced =
-			MoveFileExW(temporaryKey.c_str(), privateKeyPath.c_str(), MOVEFILE_REPLACE_EXISTING) &&
-			MoveFileExW(temporaryCertificate.c_str(), certificatePath.c_str(), MOVEFILE_REPLACE_EXISTING);
+		constexpr DWORD flags = MOVEFILE_REPLACE_EXISTING;
+		replaced = MoveFileExW(temporaryKey.c_str(), privateKeyPath.c_str(), flags) &&
+			   MoveFileExW(temporaryCertificate.c_str(), certificatePath.c_str(), flags);
 #else
 		std::error_code error;
 		std::filesystem::rename(temporaryKey, privateKeyPath, error);
-
 		if (!error) {
 			std::filesystem::rename(temporaryCertificate, certificatePath, error);
 		}
-
 		replaced = !error;
 #endif
 	}
@@ -226,38 +292,37 @@ bool CertificateManager::generateCertificate(const std::filesystem::path &privat
 	return replaced;
 }
 
-bool CertificateManager::isCertificateValid(const std::filesystem::path &certificatePath) {
+bool CertificateManager::ensureValidCertificate(const std::filesystem::path &privateKeyPath,
+						const std::filesystem::path &certificatePath) {
 	std::lock_guard lock(s_mutex);
 
 	const X509Ptr certificate = readCertificate(certificatePath);
-	if (!certificate) {
-		return false;
+	if (certificate && isCertificateTimeValid(certificate.get())) {
+		const EvpPkeyPtr key = readPrivateKey(privateKeyPath);
+		if (key && X509_check_private_key(certificate.get(), key.get()) == 1) {
+			return true;
+		}
+		ERR_clear_error();
 	}
 
-	const time_t now = time(nullptr);
-	const int notBefore = ASN1_TIME_cmp_time_t(X509_get0_notBefore(certificate.get()), now);
-	const int notAfter = ASN1_TIME_cmp_time_t(X509_get0_notAfter(certificate.get()),
-						  now + CERTIFICATE_MINIMAL_TIME_LEFT_SECONDS);
+	return generateCertificateLocked(privateKeyPath, certificatePath);
+}
 
-	return (notBefore == -1 || notBefore == 0) && notAfter == 1;
+bool CertificateManager::generateCertificate(const std::filesystem::path &privateKeyPath,
+					     const std::filesystem::path &certificatePath) {
+	std::lock_guard lock(s_mutex);
+	return generateCertificateLocked(privateKeyPath, certificatePath);
+}
+
+bool CertificateManager::isCertificateValid(const std::filesystem::path &certificatePath) {
+	std::lock_guard lock(s_mutex);
+	const X509Ptr certificate = readCertificate(certificatePath);
+	return isCertificateTimeValid(certificate.get());
 }
 
 bool CertificateManager::isPrivateKeyValid(const std::filesystem::path &privateKeyPath) {
 	std::lock_guard lock(s_mutex);
-
-	std::ifstream file(privateKeyPath, std::ios::binary);
-	if (!file) {
-		return false;
-	}
-
-	const std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-	const BioPtr bio(BIO_new_mem_buf(contents.data(), static_cast<int>(contents.size())), BIO_free);
-	if (!bio) {
-		return false;
-	}
-
-	const EvpPkeyPtr key(PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
-	return key != nullptr;
+	return readPrivateKey(privateKeyPath) != nullptr;
 }
 
 bool CertificateManager::keysMatch(const std::filesystem::path &privateKeyPath,
@@ -265,21 +330,16 @@ bool CertificateManager::keysMatch(const std::filesystem::path &privateKeyPath,
 	std::lock_guard lock(s_mutex);
 
 	const X509Ptr certificate = readCertificate(certificatePath);
-	std::ifstream file(privateKeyPath, std::ios::binary);
-
-	if (!certificate || !file) {
+	const EvpPkeyPtr key = readPrivateKey(privateKeyPath);
+	if (!certificate || !key) {
 		return false;
 	}
 
-	const std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-	const BioPtr bio(BIO_new_mem_buf(contents.data(), static_cast<int>(contents.size())), BIO_free);
-
-	if (!bio) {
-		return false;
+	const bool match = X509_check_private_key(certificate.get(), key.get()) == 1;
+	if (!match) {
+		ERR_clear_error();
 	}
-
-	const EvpPkeyPtr key(PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
-	return key && X509_check_private_key(certificate.get(), key.get()) == 1;
+	return match;
 }
 
 std::string CertificateManager::getCertificateFingerprint(const std::filesystem::path &certificatePath) {
@@ -293,6 +353,7 @@ std::string CertificateManager::getCertificateFingerprint(const std::filesystem:
 	unsigned char digest[EVP_MAX_MD_SIZE]{};
 	unsigned int digestLength = 0;
 	if (X509_digest(certificate.get(), EVP_sha256(), digest, &digestLength) != 1 || digestLength == 0) {
+		ERR_clear_error();
 		return {};
 	}
 

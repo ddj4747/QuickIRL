@@ -13,6 +13,7 @@ rtmp: yes
 rtmpAddress: :1935
 webrtc: yes
 webrtcAddress: :8889
+webrtcLocalUDPAddress: :8189
 moq: yes
 moqHTTP2Address: :8892
 moqHTTP3Address: :8892

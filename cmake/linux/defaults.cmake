@@ -35,6 +35,12 @@ set(
   \\.github/
   \\.gitignore
   \\.ccache/
+  \\.deps/
+  \\.env$
+  CMakeUserPresets\\.json$
+  __pycache__/
+  obs-portable/
+  /build/
   build_.*
   cmake/\\.CMakeBuildNumber
   release/

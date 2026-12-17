@@ -1,13 +1,12 @@
 #include <MultiValueSlider.h>
 
-#include <QMessageBox>
 #include <QStyle>
 #include <QStylePainter>
 #include <qevent.h>
 #include <algorithm>
 
 MultiValueSlider::MultiValueSlider(QWidget *parent) : QSlider(Qt::Horizontal, parent) {
-	setRange(0, 100);
+	setRange(c_defaultMinValue, c_defaultMaxValue);
 	setMouseTracking(true);
 }
 
@@ -143,9 +142,13 @@ void MultiValueSlider::mousePressEvent(QMouseEvent *event) {
 }
 
 void MultiValueSlider::mouseReleaseEvent(QMouseEvent *event) {
+	const bool wasPressed = m_isMousePressed;
 	m_isMousePressed = false;
 	m_activeValueIndex = -1;
 	updateHoveredHandle(event->position());
+	if (wasPressed) {
+		update();
+	}
 	event->accept();
 }
 
@@ -174,6 +177,11 @@ void MultiValueSlider::mouseMoveEvent(QMouseEvent *event) {
 		if (newValue > nextValue) {
 			newValue = nextValue;
 		}
+	}
+
+	if (m_values.at(m_activeValueIndex) == newValue) {
+		event->accept();
+		return;
 	}
 
 	m_values[m_activeValueIndex] = newValue;

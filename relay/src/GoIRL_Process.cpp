@@ -1,11 +1,17 @@
 #include <GoIRL_Process.h>
+#include <ProcessStop.h>
 
 #include <QByteArray>
-#include <spdlog/spdlog.h>
-#include <filesystem>
+#include <QStringList>
 #include <QThread>
+#include <format>
+#include <spdlog/spdlog.h>
 
-static constexpr int c_stopTimeoutMs = 5000;
+#ifdef __linux__
+#include <csignal>
+#include <sys/prctl.h>
+#include <unistd.h>
+#endif
 
 GoIRL_Process::GoIRL_Process(const uint16_t port, const uint16_t srtPort, const QString &executablePath)
 	: m_executablePath(executablePath),
@@ -14,13 +20,8 @@ GoIRL_Process::GoIRL_Process(const uint16_t port, const uint16_t srtPort, const 
 
 GoIRL_Process::~GoIRL_Process() {
 	if (m_process != nullptr) {
-		(void)m_process->disconnect(this);
-		m_process->kill();
-		m_process->waitForFinished(c_stopTimeoutMs);
-		m_process = nullptr;
+		terminateProcess();
 	}
-
-	m_localSrtPort = 0;
 }
 
 void GoIRL_Process::startServer(const std::string &streamKey) {
@@ -45,9 +46,22 @@ void GoIRL_Process::startServer(const std::string &streamKey) {
 	m_stopRequested = false;
 	m_process = new QProcess(this);
 
+#ifdef __linux__
+	const pid_t parentPid = ::getpid();
+	m_process->setChildProcessModifier([parentPid]() {
+		(void)::prctl(PR_SET_PDEATHSIG, SIGTERM);
+		if (::getppid() != parentPid) {
+			::_exit(0);
+		}
+	});
+#endif
+
 	connect(m_process, &QProcess::errorOccurred, this, &GoIRL_Process::onProcessErrorOccurred);
 	connect(m_process, &QProcess::finished, this, &GoIRL_Process::onProcessFinished);
 	connect(m_process, &QProcess::readyReadStandardOutput, this, [this]() {
+		if (m_process == nullptr) {
+			return;
+		}
 		const QByteArray output = m_process->readAllStandardOutput().trimmed();
 
 		if (!output.isEmpty())
@@ -57,12 +71,16 @@ void GoIRL_Process::startServer(const std::string &streamKey) {
 
 	const QString streamIdArgument = QString::fromUtf8(streamKey.data(), static_cast<qsizetype>(streamKey.size()));
 
+	QStringList arguments{QStringLiteral("-mode=server"), QStringLiteral("-cli"), QStringLiteral("-insecure")};
+#ifndef NDEBUG
+	arguments << QStringLiteral("-verbose");
+#endif
+	arguments << (QStringLiteral("-srtla-port=") + QString::number(m_port))
+		  << (QStringLiteral("-srt-port=") + QString::number(m_localSrtPort))
+		  << (QStringLiteral("-streamId=") + streamIdArgument);
+
 	spdlog::info("starting go-irl SRTLA on {}, SRT downstream on {}", m_port, m_localSrtPort);
-	m_process->start(m_executablePath,
-			 {QStringLiteral("-mode=server"), QStringLiteral("-cli"), QStringLiteral("-insecure"),
-			  QStringLiteral("-verbose"), QStringLiteral("-srtla-port=") + QString::number(m_port),
-			  QStringLiteral("-srt-port=") + QString::number(m_localSrtPort),
-			  QStringLiteral("-streamId=") + streamIdArgument});
+	m_process->start(m_executablePath, arguments);
 }
 
 uint16_t GoIRL_Process::localSrtPort() const {
@@ -75,20 +93,23 @@ void GoIRL_Process::stopServer() {
 		return;
 	}
 
-	if (m_process == nullptr) {
+	if (m_process == nullptr || m_stopRequested) {
 		return;
 	}
 
 	m_stopRequested = true;
-	m_process->kill();
+	process_stop::request(m_process);
 }
 
 std::string GoIRL_Process::getStreamUrl(const std::string &publicAddress) {
+	if (publicAddress.find(':') != std::string::npos && (publicAddress.empty() || publicAddress.front() != '[')) {
+		return std::format("srtla://[{}]:{}", publicAddress, m_port);
+	}
 	return std::format("srtla://{}:{}", publicAddress, m_port);
 }
 
 bool GoIRL_Process::running() const {
-	return m_process != nullptr && m_process->state() == QProcess::Running;
+	return m_process != nullptr && m_process->state() != QProcess::NotRunning;
 }
 
 void GoIRL_Process::onProcessErrorOccurred(const QProcess::ProcessError error) {
@@ -107,11 +128,12 @@ void GoIRL_Process::readProcessError() {
 	}
 
 	m_stderrBuffer.append(m_process->readAllStandardError());
+	qsizetype cursor = 0;
 	qsizetype newline = 0;
 
-	while ((newline = m_stderrBuffer.indexOf('\n')) >= 0) {
-		const QByteArray line = m_stderrBuffer.left(newline).trimmed();
-		m_stderrBuffer.remove(0, newline + 1);
+	while ((newline = m_stderrBuffer.indexOf('\n', cursor)) >= 0) {
+		const QByteArray line = m_stderrBuffer.mid(cursor, newline - cursor).trimmed();
+		cursor = newline + 1;
 
 		if (line.isEmpty()) {
 			continue;
@@ -119,10 +141,23 @@ void GoIRL_Process::readProcessError() {
 
 		spdlog::warn("go-irl: {}", line.constData());
 
-		if (!m_listening && line.contains("Listening on")) {
+		if (!m_listening && line.contains("Listening on shared SRTLA UDP")) {
 			m_listening = true;
 			emit serverStarted();
+		} else if (line.contains("SRTLA stream connected to relay from ")) {
+			emit publisherChanged(true);
+		} else if (line.contains("SRTLA stream disconnected from relay:") ||
+			   line.contains("Shared listener disconnected; reconnecting")) {
+			emit publisherChanged(false);
 		}
+	}
+
+	if (cursor > 0) {
+		m_stderrBuffer.remove(0, cursor);
+	}
+
+	if (m_stderrBuffer.size() > c_maxOutputBufferBytes) {
+		m_stderrBuffer.clear();
 	}
 }
 
@@ -158,8 +193,7 @@ void GoIRL_Process::onProcessFinished(const int exitCode, const QProcess::ExitSt
 
 void GoIRL_Process::terminateProcess() {
 	(void)m_process->disconnect(this);
-	m_process->kill();
-	m_process->waitForFinished(c_stopTimeoutMs);
+	process_stop::andWait(m_process);
 	m_process->deleteLater();
 	m_process = nullptr;
 	m_stopRequested = false;

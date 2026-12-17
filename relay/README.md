@@ -4,16 +4,20 @@ The relay starts an HTTPS API server on port 8080 by default. It creates
 `key.pem` and `cert.pem` in `RELAY_CONFIG_DIR`, or beside the executable if
 that variable is unset.
 
-The relay stores its API key in `api-key` in that same directory. It generates
-and prints a key on first startup. Run `obs-relay --generate-api-key` with the
-same `RELAY_CONFIG_DIR` to replace the key and print the new one; running relay
-servers use the replacement for subsequent requests. Send the key in the
+On first startup the relay generates `api-key` and `obs-key` in the same
+directory and prints their paths. Run `obs-relay --generate-api-key` with the
+same `RELAY_CONFIG_DIR` to replace the API key and print the new one. Running
+servers use the replacement for subsequent requests. Send the API key in the
 `Authorization` header for each request.
 
 The API maintains an in-memory feed list and starts backends asynchronously.
 The list is lost when the relay exits.
 Protocols are case-insensitive: `MoQ`, `SRT`, `WebRTC`, `RTSP`, `RTMP`,
-and `SRTLA`.
+and `SRTLA`. Stream keys accept 1–128 ASCII letters, digits, hyphens,
+underscores, periods and tildes. The names `.` and `..` are invalid. A rejected
+request returns `400` with a JSON `error` that explains why. Multiple SRTLA
+feeds can share the configured ports. Each key also reserves its `-client`
+and `-stats` IDs on the same SRTLA listener. Conflicts return `409`.
 
 - `POST /feeds` with JSON `{"protocol":"SRT","streamKey":"example"}` adds a
   feed and returns `202` with a `link` to the requested feed. Duplicate stream
@@ -26,8 +30,15 @@ and `SRTLA`.
   if it does not exist.
 - `GET /feeds` returns a JSON array of objects containing `protocol`,
   `streamKey`, `link`, `status` (`starting`, `running`, `stopping`, or
-  `failed`), and `available` (whether a publisher is currently sending).
-  Failed entries include an `error` field.
+  `failed`), and `available`. A running feed can be idle. SRTLA becomes available
+  when go-irl accepts a publisher. Other feeds follow MediaMTX path availability.
+  The decoder may still need to wait for a keyframe. Failed entries include an
+  `error` field.
+- `GET /feeds?streamKey=example&knownAvailable=0&waitMs=25000` waits up to
+  25 seconds for availability to change, the feed to fail, or the feed to
+  disappear. Set `knownAvailable=1` when waiting for a disconnect. The response
+  contains the full feed list. If 16 requests are already waiting, the relay
+  returns the current list immediately.
 - `GET /obs-control` returns the public OBS control HTTPS `address` and OBS
   `websocket` connection URL, for example
   `{"address":"https://relay.example:8081","websocket":"wss://relay.example:8081/_relay/obs"}`.
@@ -35,12 +46,11 @@ and `SRTLA`.
 - `GET /status` returns `{"status":"ok"}` while the authenticated API is
   responding; it does not check the health of each feed.
 
-The relay discovers its public IPv4 address using `curl` and
-`https://api.ipify.org` at startup and refreshes it every five minutes. The
-Docker image includes curl; other installations must provide it on `PATH`.
-Discovery runs asynchronously. Until
-it succeeds, links use the request's `Host` header; existing feed links update
-when an address is discovered. If a later lookup fails, the last discovered
+The relay looks up its public IPv4 address asynchronously through Qt Network
+at startup and every five minutes. Set `RELAY_IP_DISCOVERY_URL` to override
+the default `https://api.ipify.org` endpoint or set it to an empty string to
+disable discovery. Until discovery succeeds, links use the request's `Host`
+header. Existing feed links update when an address is discovered. If a later lookup fails, the last discovered
 address is retained.
 
 Optionally set `RELAY_PUBLIC_HOST` to an IP address or domain (without a scheme
@@ -82,13 +92,17 @@ ports:
   rtcp: 8001
   rtmp: 1935
   webrtc: 8889
+  webrtc_udp: 8189
   moq: 8892
   moq_quic: 8893
   media_api: 9997
 ```
 
-All ports must be integers between 1 and 65535. The relay uses the configured
-ports in publish links. Make sure the chosen ports are available and that
+All ports must be integers between 1 and 65535. MediaMTX requires an even
+`rtp` port followed immediately by `rtcp`. Reserve `srtla_srt` for both
+UDP media and the local TCP broker. Only UDP needs publishing for that port.
+WebRTC uses the `webrtc` TCP port for signaling and `webrtc_udp` for ICE.
+The relay uses the configured ports in publish links. Make sure the chosen ports are available and that
 Docker port mappings and firewall rules match. In Docker, mount a persistent
 directory at `/var/lib/relay` to edit and retain `relay.yml`, certificates,
 and the API key. For example, after creating that directory and its config:
