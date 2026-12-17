@@ -9,6 +9,7 @@
 #include <QSizePolicy>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <cmath>
 
 AppQrRow::AppQrRow(QWidget *parent) : QWidget(parent) {
 	setObjectName(QStringLiteral("pluginSourceQrRow"));
@@ -111,9 +112,10 @@ void AppQrRow::updatePixmap(const int index) {
 		return;
 	}
 
-	const int modules = std::max(1, qr.width());
-	const int factor = std::max(1, m_side / modules);
-	const int pixels = modules * factor;
+	const qreal dpr = devicePixelRatioF();
+	const int targetPixels = std::max(1, static_cast<int>(std::lround(m_side * dpr)));
+	QPixmap scaled = qr.scaled(targetPixels, targetPixels, Qt::KeepAspectRatio, Qt::FastTransformation);
+	scaled.setDevicePixelRatio(dpr);
 	preview->setText(QString());
-	preview->setPixmap(qr.scaled(pixels, pixels, Qt::KeepAspectRatio, Qt::FastTransformation));
+	preview->setPixmap(scaled);
 }
