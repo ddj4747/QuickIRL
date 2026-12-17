@@ -108,7 +108,9 @@ void GoIRL_Process::startServer(const std::string &streamKey) {
 	const QString streamIdArgument = QString::fromUtf8(streamKey.data(), static_cast<qsizetype>(streamKey.size()));
 	obs_log(LOG_INFO, "starting go-irl SRTLA on %u, local SRT on %u, stream %s", m_port, m_localSrtPort,
 		streamKey.c_str());
-	QStringList args{QStringLiteral("-mode=server"), QStringLiteral("-cli"), QStringLiteral("-insecure"),
+	QStringList args{QStringLiteral("-mode=server"),
+			 QStringLiteral("-cli"),
+			 QStringLiteral("-insecure"),
 			 QStringLiteral("-srtla-port=") + QString::number(m_port),
 			 QStringLiteral("-srt-port=") + QString::number(m_localSrtPort),
 			 QStringLiteral("-streamId=") + streamIdArgument};
@@ -137,8 +139,7 @@ void GoIRL_Process::stopServer() {
 }
 
 std::string GoIRL_Process::getStreamUrl(const std::string &publicAddress) {
-	if (publicAddress.find(':') != std::string::npos &&
-	    (publicAddress.empty() || publicAddress.front() != '[')) {
+	if (publicAddress.find(':') != std::string::npos && (publicAddress.empty() || publicAddress.front() != '[')) {
 		return std::format("srtla://[{}]:{}", publicAddress, m_port);
 	}
 	return std::format("srtla://{}:{}", publicAddress, m_port);

@@ -376,39 +376,40 @@ void MediamtxManager::addInputWhenReady(const std::string &streamId, const Strea
 	const QJsonDocument doc(body);
 	QNetworkReply *const reply = m_networkAccessManager->sendCustomRequest(request, "POST", doc.toJson());
 
-	connect(reply, &QNetworkReply::finished, this, [this, reply, qname, publishUrl, streamId, protocol, mediaPath, process = m_processGeneration]() {
-		if (process != m_processGeneration) {
+	connect(reply, &QNetworkReply::finished, this,
+		[this, reply, qname, publishUrl, streamId, protocol, mediaPath, process = m_processGeneration]() {
+			if (process != m_processGeneration) {
+				reply->deleteLater();
+				return;
+			}
+
+			const bool stillWanted = m_inFlightAdds.erase(streamId) > 0;
+			const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
+
+			if (reply->error() != QNetworkReply::NoError || !isHttpSuccess(status)) {
+				const QString error = reply->error() != QNetworkReply::NoError
+							      ? reply->errorString()
+							      : QStringLiteral("HTTP %1").arg(status.toInt());
+
+				spdlog::error("failed to add MediaMTX input '{}': {}", qUtf8Printable(qname),
+					      qUtf8Printable(error));
+				if (stillWanted) {
+					emit inputError(qname, error);
+				}
+			} else if (!stillWanted) {
+				if (ready()) {
+					removeInput(streamId, protocol);
+				}
+			} else {
+				m_inputs.insert_or_assign(streamId, TrackedInput{protocol, mediaPath, false});
+				++m_statusPollGeneration;
+				updateStatusTimerState();
+				emit inputAdded(qname, publishUrl);
+				pollInputAvailability();
+			}
+
 			reply->deleteLater();
-			return;
-		}
-
-		const bool stillWanted = m_inFlightAdds.erase(streamId) > 0;
-		const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
-
-		if (reply->error() != QNetworkReply::NoError || !isHttpSuccess(status)) {
-			const QString error = reply->error() != QNetworkReply::NoError
-						      ? reply->errorString()
-						      : QStringLiteral("HTTP %1").arg(status.toInt());
-
-			spdlog::error("failed to add MediaMTX input '{}': {}", qUtf8Printable(qname),
-				      qUtf8Printable(error));
-			if (stillWanted) {
-				emit inputError(qname, error);
-			}
-		} else if (!stillWanted) {
-			if (ready()) {
-				removeInput(streamId, protocol);
-			}
-		} else {
-			m_inputs.insert_or_assign(streamId, TrackedInput{protocol, mediaPath, false});
-			++m_statusPollGeneration;
-			updateStatusTimerState();
-			emit inputAdded(qname, publishUrl);
-			pollInputAvailability();
-		}
-
-		reply->deleteLater();
-	});
+		});
 }
 
 void MediamtxManager::removeInput(const std::string &name, const StreamProtocol protocol) {

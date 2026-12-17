@@ -184,8 +184,7 @@ const AVCodec *SRT_FrameReceiver::findSoftwareDecoder(const AVCodecID codecId) {
 
 	void *iterator = nullptr;
 	while (const AVCodec *codec = av_codec_iterate(&iterator)) {
-		if (av_codec_is_decoder(codec) && codec->id == codecId &&
-		    (codec->capabilities & hardwareCaps) == 0) {
+		if (av_codec_is_decoder(codec) && codec->id == codecId && (codec->capabilities & hardwareCaps) == 0) {
 			return codec;
 		}
 	}
@@ -212,11 +211,10 @@ void SRT_FrameReceiver::setObsColorMetadata(obs_source_frame &obsFrame, const AV
 		colorSpace = VIDEO_CS_SRGB;
 	}
 
-	const video_range_type range =
-		(frame->color_range == AVCOL_RANGE_JPEG ||
-		 (frame->color_range == AVCOL_RANGE_UNSPECIFIED && isJpegPixFmt))
-			? VIDEO_RANGE_FULL
-			: VIDEO_RANGE_PARTIAL;
+	const video_range_type range = (frame->color_range == AVCOL_RANGE_JPEG ||
+					(frame->color_range == AVCOL_RANGE_UNSPECIFIED && isJpegPixFmt))
+					       ? VIDEO_RANGE_FULL
+					       : VIDEO_RANGE_PARTIAL;
 
 	obsFrame.full_range = range == VIDEO_RANGE_FULL;
 	obsFrame.trc = static_cast<uint8_t>(trc);
@@ -455,13 +453,12 @@ bool SRT_FrameReceiver::transferHardwareFrame(AVFrame *input, AVFrame *&output, 
 
 	if (m_hwTransferMode == HwTransferMode::Probe || m_hwTransferMode == HwTransferMode::DirectMap) {
 		av_frame_unref(m_cpuTransferFrame.get());
-		const int mapRet = av_hwframe_map(m_cpuTransferFrame.get(), input,
-						  AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
+		const int mapRet =
+			av_hwframe_map(m_cpuTransferFrame.get(), input, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
 		if (mapRet == 0 && !isHardwareFrame(m_cpuTransferFrame.get())) {
 			m_hwTransferMode = HwTransferMode::DirectMap;
 			if (!m_loggedHardwareFrameTransfer) {
-				const char *formatName =
-					av_get_pix_fmt_name(static_cast<AVPixelFormat>(input->format));
+				const char *formatName = av_get_pix_fmt_name(static_cast<AVPixelFormat>(input->format));
 				obs_log(LOG_INFO, "SRT_FrameReceiver: zero-copy mapping %s frames for OBS",
 					formatName ? formatName : "hardware");
 				m_loggedHardwareFrameTransfer = true;
@@ -1428,6 +1425,7 @@ void SRT_FrameReceiver::submitFrame(AVFrame *frame) {
 
 	struct MappedFrameGuard {
 		AVFrame *mappedFrame = nullptr;
+
 		~MappedFrameGuard() {
 			if (mappedFrame) {
 				av_frame_unref(mappedFrame);

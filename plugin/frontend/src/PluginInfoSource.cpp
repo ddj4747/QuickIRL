@@ -187,13 +187,13 @@ void PluginInfoSource::loadIcon() {
 		for (size_t level = 0; level < m_iconTextures.size(); ++level) {
 			const PendingAlpha &src = pending[level];
 			const uint8_t *dataPtr = src.alpha.data();
-			gs_texture_t *tex =
-				gs_texture_create(src.paddedWidth, src.paddedHeight, GS_A8, 1, &dataPtr, 0);
+			gs_texture_t *tex = gs_texture_create(src.paddedWidth, src.paddedHeight, GS_A8, 1, &dataPtr, 0);
 			if (!tex) {
 				allUploaded = false;
 				break;
 			}
-			m_iconTextures[level] = CachedIconTexture{tex, src.maskWidth, src.paddedWidth, src.paddedHeight};
+			m_iconTextures[level] =
+				CachedIconTexture{tex, src.maskWidth, src.paddedWidth, src.paddedHeight};
 		}
 
 		if (allUploaded) {
@@ -469,8 +469,7 @@ uint32_t PluginInfoSource::height() const {
 }
 
 void PluginInfoSource::drawIcon(const uint32_t iconWidth, const uint32_t iconHeight) const {
-	if (!m_iconLoaded || !m_iconEffect || !m_hasCachedStats.load() || iconWidth == 0 ||
-	    iconHeight == 0) {
+	if (!m_iconLoaded || !m_iconEffect || !m_hasCachedStats.load() || iconWidth == 0 || iconHeight == 0) {
 		return;
 	}
 

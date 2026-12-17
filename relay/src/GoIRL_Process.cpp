@@ -102,8 +102,7 @@ void GoIRL_Process::stopServer() {
 }
 
 std::string GoIRL_Process::getStreamUrl(const std::string &publicAddress) {
-	if (publicAddress.find(':') != std::string::npos &&
-	    (publicAddress.empty() || publicAddress.front() != '[')) {
+	if (publicAddress.find(':') != std::string::npos && (publicAddress.empty() || publicAddress.front() != '[')) {
 		return std::format("srtla://[{}]:{}", publicAddress, m_port);
 	}
 	return std::format("srtla://{}:{}", publicAddress, m_port);

@@ -562,8 +562,8 @@ void PluginSource::startReceiver() {
 						const std::lock_guard<std::recursive_mutex> lock(
 							source->m_lifetime->mutex);
 						if (source->m_lifetime->alive &&
-						    source->m_lifetime->generation == generation &&
-						    source->m_running && source->m_protocol == StreamProtocol::Pull &&
+						    source->m_lifetime->generation == generation && source->m_running &&
+						    source->m_protocol == StreamProtocol::Pull &&
 						    !source->m_streamHandler) {
 							source->startStreamHandler();
 						}

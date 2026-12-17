@@ -146,8 +146,8 @@ void MediamtxManager::handleOutputLine(const QByteArray &line) {
 		const qsizetype nameStart = pathStart + pathPrefix.size();
 		const qsizetype markerPos = line.indexOf(availableMarker, nameStart);
 		if (markerPos > nameStart) {
-			const QString mediaPath = QString::fromUtf8(line.constData() + nameStart,
-								    markerPos - nameStart);
+			const QString mediaPath =
+				QString::fromUtf8(line.constData() + nameStart, markerPos - nameStart);
 			for (const auto &[streamId, entry] : m_inputs) {
 				if (entry.mediaPath == mediaPath) {
 					setInputAvailability(streamId, true);

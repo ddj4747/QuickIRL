@@ -69,15 +69,20 @@ ports:
 	}
 
 	RelayConfig parsed;
-	const std::map<std::string, uint16_t RelayConfig::*> fields = {
-		{"api", &RelayConfig::apiPort},           {"obs_control", &RelayConfig::obsControlPort},
-		{"srtla", &RelayConfig::srtlaPort},       {"srtla_srt", &RelayConfig::srtlaSrtPort},
-		{"srt", &RelayConfig::srtPort},           {"rtsp", &RelayConfig::rtspPort},
-		{"rtp", &RelayConfig::rtpPort},           {"rtcp", &RelayConfig::rtcpPort},
-		{"rtmp", &RelayConfig::rtmpPort},         {"webrtc", &RelayConfig::webRtcPort},
-		{"webrtc_udp", &RelayConfig::webRtcUdpPort},
-		{"moq", &RelayConfig::moqPort},           {"moq_quic", &RelayConfig::moqQuicPort},
-		{"media_api", &RelayConfig::mediaApiPort}};
+	const std::map<std::string, uint16_t RelayConfig::*> fields = {{"api", &RelayConfig::apiPort},
+								       {"obs_control", &RelayConfig::obsControlPort},
+								       {"srtla", &RelayConfig::srtlaPort},
+								       {"srtla_srt", &RelayConfig::srtlaSrtPort},
+								       {"srt", &RelayConfig::srtPort},
+								       {"rtsp", &RelayConfig::rtspPort},
+								       {"rtp", &RelayConfig::rtpPort},
+								       {"rtcp", &RelayConfig::rtcpPort},
+								       {"rtmp", &RelayConfig::rtmpPort},
+								       {"webrtc", &RelayConfig::webRtcPort},
+								       {"webrtc_udp", &RelayConfig::webRtcUdpPort},
+								       {"moq", &RelayConfig::moqPort},
+								       {"moq_quic", &RelayConfig::moqQuicPort},
+								       {"media_api", &RelayConfig::mediaApiPort}};
 
 	try {
 		const YAML::Node root =

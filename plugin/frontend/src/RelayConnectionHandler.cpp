@@ -381,9 +381,10 @@ void RelayConnectionHandler::startAvailabilityWatcher() {
 				const QJsonObject entry = feed.toObject();
 
 				if (entry.value(QStringLiteral("streamKey")).toString() == streamKey) {
-					if (entry.value(QStringLiteral("status")).toString() == QStringLiteral("failed")) {
-						reportError(entry.value(QStringLiteral("error")).toString(
-							QStringLiteral("Relay feed failed.")));
+					if (entry.value(QStringLiteral("status")).toString() ==
+					    QStringLiteral("failed")) {
+						reportError(entry.value(QStringLiteral("error"))
+								    .toString(QStringLiteral("Relay feed failed.")));
 						return;
 					}
 					available = entry.value(QStringLiteral("available")).toBool();

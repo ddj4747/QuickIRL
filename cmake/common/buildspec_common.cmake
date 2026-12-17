@@ -211,11 +211,7 @@ function(_check_dependencies)
         set(_libobs_installed TRUE)
       endif()
 
-      if(
-        OBS_DEPENDENCY_${dependency}_${arch}_HASH STREQUAL ${hash}
-        AND _obs_frontend_installed
-        AND _libobs_installed
-      )
+      if(OBS_DEPENDENCY_${dependency}_${arch}_HASH STREQUAL ${hash} AND _obs_frontend_installed AND _libobs_installed)
         list(APPEND CMAKE_PREFIX_PATH "${dependencies_dir}")
         set(_obs_studio_needed FALSE)
         set(skip TRUE)

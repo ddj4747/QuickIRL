@@ -24,8 +24,9 @@ const QString PluginDock::ARROW_DOWN_ICON_PATH = QStringLiteral("down.svg");
 
 void PluginDock::refreshCachedStatusIcons() {
 	m_activeStatusIcon = QIcon(QStringLiteral(":/res/images/streaming-active.svg"));
-	m_inactiveStatusIcon = QIcon(obs_frontend_is_theme_dark() ? QStringLiteral("theme:Dark/streaming-inactive.svg")
-								 : QStringLiteral(":/res/images/streaming-inactive.svg"));
+	m_inactiveStatusIcon = QIcon(obs_frontend_is_theme_dark()
+					     ? QStringLiteral("theme:Dark/streaming-inactive.svg")
+					     : QStringLiteral(":/res/images/streaming-inactive.svg"));
 }
 
 const QIcon &PluginDock::streamStatusIcon(const bool active) const {

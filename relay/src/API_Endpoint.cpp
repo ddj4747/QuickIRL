@@ -284,9 +284,9 @@ void API_Endpoint::refreshPublicIp() {
 			m_publicHost = publicHost;
 
 			for (auto &[streamKey, feed] : m_feeds) {
-				feed.link = m_mediaManager
-						    ->publishLink(streamKey, feedProtocol(feed.protocol), publicHost)
-						    .toStdString();
+				feed.link =
+					m_mediaManager->publishLink(streamKey, feedProtocol(feed.protocol), publicHost)
+						.toStdString();
 			}
 		} else {
 			spdlog::warn("Could not discover public IPv4 address; using the last available host");

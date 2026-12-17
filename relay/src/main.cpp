@@ -173,8 +173,8 @@ int main(int argc, char **argv) {
 			QTextStream(stdout) << key << Qt::endl;
 		} else {
 			QTextStream(regenObsKey ? stderr : stdout)
-				<< "Relay API key saved to " << QDir(configDirectory).filePath(QStringLiteral("api-key"))
-				<< Qt::endl;
+				<< "Relay API key saved to "
+				<< QDir(configDirectory).filePath(QStringLiteral("api-key")) << Qt::endl;
 		}
 	}
 
