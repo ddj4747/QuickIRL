@@ -6,13 +6,43 @@
 #include <plugin-support.h>
 
 #include <QByteArray>
+#include <QHostAddress>
 #include <QStringList>
+#include <QTcpServer>
 #include <QThread>
 #include <format>
 #include <util/bmem.h>
 
+std::mutex GoIRL_Process::s_sharedSrtPortsMutex;
+std::map<uint16_t, uint16_t> GoIRL_Process::s_sharedSrtPorts;
+
+uint16_t GoIRL_Process::sharedLocalSrtPort(const uint16_t srtlaPort) {
+	std::lock_guard<std::mutex> lock(s_sharedSrtPortsMutex);
+	if (const auto it = s_sharedSrtPorts.find(srtlaPort); it != s_sharedSrtPorts.end()) {
+		return it->second;
+	}
+
+	for (int attempt = 0; attempt < c_maxPortProbeAttempts; ++attempt) {
+		const uint16_t candidate = PortForwarder::reserveUdpPort();
+		if (candidate == 0) {
+			return 0;
+		}
+
+		QTcpServer tcpProbe;
+		if (tcpProbe.listen(QHostAddress::LocalHost, candidate)) {
+			tcpProbe.close();
+			s_sharedSrtPorts.emplace(srtlaPort, candidate);
+			return candidate;
+		}
+
+		PortForwarder::releaseUdpPort(candidate);
+	}
+
+	return 0;
+}
+
 GoIRL_Process::GoIRL_Process(const uint16_t port) : m_port(port) {
-	m_localSrtPort = PortForwarder::reserveUdpPort();
+	m_localSrtPort = sharedLocalSrtPort(m_port);
 }
 
 GoIRL_Process::~GoIRL_Process() {
@@ -22,7 +52,6 @@ GoIRL_Process::~GoIRL_Process() {
 		m_process = nullptr;
 	}
 
-	PortForwarder::releaseUdpPort(m_localSrtPort);
 	m_localSrtPort = 0;
 }
 

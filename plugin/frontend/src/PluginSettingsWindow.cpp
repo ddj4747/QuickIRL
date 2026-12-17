@@ -502,6 +502,10 @@ void PluginSettingsWindow::hideEvent(QHideEvent *event) {
 			saveConnectionSettings();
 		}
 	}
+	if (!m_shutdownPrepared && m_refreshSourcesTimer && m_refreshSourcesTimer->isActive()) {
+		m_refreshSourcesTimer->stop();
+		PluginSource::refreshConnections();
+	}
 	if (m_sceneSwitcherSaveTimer && m_sceneSwitcherSaveTimer->isActive()) {
 		m_sceneSwitcherSaveTimer->stop();
 		saveSceneSwitcherSettings();
