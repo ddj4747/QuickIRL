@@ -3,8 +3,6 @@
 #include <cstddef>
 #include <string_view>
 
-// Stream keys accepted by the relay. Every allowed character is unreserved in URLs and valid in a
-// MediaMTX path name, so publish links and SRT stream IDs carry the key unchanged.
 namespace stream_key {
 
 inline constexpr std::size_t c_maxLength = 128;

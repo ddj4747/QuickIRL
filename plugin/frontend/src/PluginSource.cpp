@@ -149,17 +149,14 @@ std::vector<std::pair<std::string, uint64_t>> PluginSource::getBitrates() {
 }
 
 PluginSource::PluginSource(obs_data_t *settings, obs_source_t *source) : m_source(source) {
-	// This source is latency-sensitive. OBS's default async queue can retain
-	// several decoded frames before presenting them, which is visible as a
-	// black-screen delay during stream startup and scene switching.
 	obs_source_set_async_unbuffered(m_source, true);
 
 	for (const AVCodecID codecId : c_videoCodecs) {
-		m_decoderInfos.emplace(codecId, findDecoders(codecId));
+		m_decoderInfos.emplace(codecId, FFmpegCodecUtils::findDecoders(codecId));
 	}
 
 	for (const AVCodecID codecId : c_audioCodecs) {
-		m_decoderInfos.emplace(codecId, findDecoders(codecId));
+		m_decoderInfos.emplace(codecId, FFmpegCodecUtils::findDecoders(codecId));
 	}
 
 	(void)readSettings(settings, this);
@@ -287,7 +284,7 @@ std::optional<PluginSource::StreamStats> PluginSource::statsForName(const std::s
 		StreamStats stats;
 		stats.bitrate = source->getBitrate();
 		stats.codec = source->videoCodec();
-		stats.width = static_cast<uint32_t>(packed >> 32);
+		stats.width = static_cast<uint32_t>(packed >> c_videoWidthShift);
 		stats.height = static_cast<uint32_t>(packed);
 		return stats;
 	}
@@ -296,7 +293,7 @@ std::optional<PluginSource::StreamStats> PluginSource::statsForName(const std::s
 }
 
 uint32_t PluginSource::width() const {
-	return static_cast<uint32_t>(m_videoSize.load() >> 32);
+	return static_cast<uint32_t>(m_videoSize.load() >> c_videoWidthShift);
 }
 
 uint32_t PluginSource::height() const {
@@ -360,10 +357,7 @@ bool PluginSource::readSettings(obs_data_t *settings, PluginSource *source) {
 }
 
 std::string PluginSource::generateStreamId() {
-	const QUuid uuid = QUuid::createUuid();
-	const std::string uuidStr = obs_helpers::toStdString(uuid.toString());
-
-	return uuidStr.substr(1, uuidStr.size() - 2);
+	return obs_helpers::toStdString(QUuid::createUuid().toString(QUuid::WithoutBraces));
 }
 
 void PluginSource::deleteOnOwningThread(QObject *object) {
@@ -485,7 +479,7 @@ void PluginSource::attachAppQrCodes(const QString &larixLink, const QString &mob
 
 	if (!rowWidget) {
 		rowWidget = new AppQrRow(container);
-		const int insertAt = std::min(streamUrlRow + 2, layout->rowCount());
+		const int insertAt = std::min(streamUrlRow + c_qrRowOffsetAfterStreamUrl, layout->rowCount());
 		layout->insertRow(insertAt, rowWidget);
 	}
 
@@ -830,7 +824,8 @@ void PluginSource::startFrameReceiver() {
 
 	m_frameReceiver->connectReceiver(
 		[this](const obs_source_frame &frame) {
-			const uint64_t packed = (static_cast<uint64_t>(frame.width) << 32) | frame.height;
+			const uint64_t packed = (static_cast<uint64_t>(frame.width) << c_videoWidthShift) |
+						frame.height;
 			if (m_videoSize.load() != packed) {
 				m_videoSize.store(packed, std::memory_order_relaxed);
 			}
@@ -850,7 +845,6 @@ void PluginSource::stopFrameReceiver() {
 	delete receiver;
 }
 
-// Callers hold m_lifetime->mutex and have already bumped the generation, which disables the handler's slots.
 void PluginSource::destroyConnectionHandler() {
 	ConnectionHandler *const handler = std::exchange(m_connectionHandler, nullptr);
 	if (handler) {
@@ -858,7 +852,6 @@ void PluginSource::destroyConnectionHandler() {
 	}
 }
 
-// Same locking contract as destroyConnectionHandler().
 void PluginSource::destroyStreamHandler() {
 	StreamHandler *const streamHandler = std::exchange(m_streamHandler, nullptr);
 	if (!streamHandler) {
@@ -981,7 +974,8 @@ obs_properties_t *PluginSource::OnGetProperties(void *data) {
 	obs_property_list_add_string(protocolList, "Stream Pull", "Pull");
 
 	obs_properties_t *advanced = obs_properties_create();
-	obs_properties_add_int(advanced, "SrtLatency", "SRT Latency (ms)", c_minSrtLatencyMs, c_maxSrtLatencyMs, 50);
+	obs_properties_add_int(advanced, "SrtLatency", "SRT Latency (ms)", c_minSrtLatencyMs, c_maxSrtLatencyMs,
+			       c_srtLatencyStepMs);
 	obs_properties_add_bool(advanced, "ForceSoftwareVideoDecoder", "Force software video decoding");
 
 	obs_properties_t *videoCodecs = obs_properties_create();

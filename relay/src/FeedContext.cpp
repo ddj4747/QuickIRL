@@ -99,7 +99,6 @@ FeedContext::FeedContext(std::string streamKey, const StreamProtocol protocol, s
 				emit started(m_link);
 			}
 		});
-		// SRTLA bypasses MediaMTX. The shared listener can be up with no publisher.
 		connect(m_goIrl, &GoIRL_Process::publisherChanged, this, [this](const bool connected) {
 			if (m_state == State::Running) {
 				emit connected ? available() : unavailable();

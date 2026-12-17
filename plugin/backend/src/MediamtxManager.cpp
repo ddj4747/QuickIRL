@@ -20,9 +20,9 @@
 #include <util/bmem.h>
 #include <vector>
 
-static constexpr int c_inputStatusPollMs = 5000;
-static constexpr int c_inputStatusTimeoutMs = 2000;
-static constexpr qsizetype c_maxOutputBufferBytes = 64 * 1024;
+bool MediamtxManager::isHttpSuccess(const QVariant &status) {
+	return status.isValid() && status.toInt() / c_httpStatusClassDivisor == c_httpSuccessClass;
+}
 
 MediamtxManager::MediamtxManager() {
 	m_networkAccessManager = new QNetworkAccessManager(this);
@@ -41,7 +41,7 @@ MediamtxManager::~MediamtxManager() {
 	}
 
 	(void)m_process->disconnect(this);
-	stopProcessAndWait(m_process);
+	KillOnCloseJob::stopAndWait(m_process);
 	m_process = nullptr;
 }
 
@@ -84,7 +84,7 @@ void MediamtxManager::startServer() {
 	m_apiReady = false;
 	m_stdoutBuffer.clear();
 	m_process = new QProcess(this);
-	attachToKillOnCloseJob(m_process);
+	KillOnCloseJob::attach(m_process);
 	connect(m_process, &QProcess::errorOccurred, this, &MediamtxManager::onProcessErrorOccurred);
 	connect(m_process, &QProcess::finished, this, &MediamtxManager::onProcessFinished);
 	connect(m_process, &QProcess::readyReadStandardOutput, this, &MediamtxManager::readProcessOutput);
@@ -139,7 +139,6 @@ void MediamtxManager::handleOutputLine(const QByteArray &line) {
 		return;
 	}
 
-	// MediaMTX logs "[path <name>] stream is available..." the moment a publisher's tracks are ready.
 	static const QByteArray pathPrefix("[path ");
 	static const QByteArray availableMarker("] stream is available");
 	const qsizetype pathStart = line.indexOf(pathPrefix);
@@ -184,7 +183,7 @@ void MediamtxManager::stopServer() {
 
 	m_stopRequested = true;
 	updateStatusTimerState();
-	requestProcessStop(m_process);
+	KillOnCloseJob::requestStop(m_process);
 }
 
 bool MediamtxManager::running() const {
@@ -327,19 +326,23 @@ void MediamtxManager::addInputWhenReady(const std::string &streamId, const Strea
 
 		switch (protocol) {
 		case StreamProtocol::RTSP:
-			publishUrl = QString("rtsp://%1:8554/%2").arg(ipStr).arg(mediaPath);
+			publishUrl = QStringLiteral("rtsp://%1:%2/%3").arg(ipStr).arg(c_rtspPort).arg(mediaPath);
 			break;
 		case StreamProtocol::RTMP:
-			publishUrl = QString("rtmp://%1:1935/%2").arg(ipStr).arg(mediaPath);
+			publishUrl = QStringLiteral("rtmp://%1:%2/%3").arg(ipStr).arg(c_rtmpPort).arg(mediaPath);
 			break;
 		case StreamProtocol::SRT:
-			publishUrl = QString("srt://%1:8890?streamid=publish:%2").arg(ipStr).arg(encodedPathName);
+			publishUrl = QStringLiteral("srt://%1:%2?streamid=publish:%3")
+					     .arg(ipStr)
+					     .arg(c_srtPort)
+					     .arg(encodedPathName);
 			break;
 		case StreamProtocol::WebRTC:
-			publishUrl = QString("http://%1:8889/%2/whip").arg(ipStr).arg(mediaPath);
+			publishUrl = QStringLiteral("http://%1:%2/%3/whip").arg(ipStr).arg(c_webRtcPort).arg(mediaPath);
 			break;
 		case StreamProtocol::MoQ:
-			publishUrl = QString("https://%1:8892/%2/publish").arg(ipStr).arg(mediaPath);
+			publishUrl =
+				QStringLiteral("https://%1:%2/%3/publish").arg(ipStr).arg(c_moqPort).arg(mediaPath);
 			break;
 		default:
 			emit inputError(qname, QStringLiteral("Unsupported protocol"));
@@ -347,7 +350,8 @@ void MediamtxManager::addInputWhenReady(const std::string &streamId, const Strea
 		}
 	}
 
-	const QUrl requestUrl = QString("http://127.0.0.1:9997/v3/config/paths/add/%1").arg(encodedPathName);
+	const QUrl requestUrl =
+		QStringLiteral("http://127.0.0.1:%1/v3/config/paths/add/%2").arg(c_apiPort).arg(encodedPathName);
 
 	QNetworkRequest request(requestUrl);
 	request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
@@ -362,12 +366,9 @@ void MediamtxManager::addInputWhenReady(const std::string &streamId, const Strea
 		[this, reply, qname, publishUrl, streamId, protocol, mediaPath]() {
 			const bool stillWanted = m_inFlightAdds.erase(streamId) > 0;
 			const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
-			const bool ok =
-				reply->error() == QNetworkReply::NoError && status.isValid() && status.toInt() / 100 == 2;
+			const bool ok = reply->error() == QNetworkReply::NoError && isHttpSuccess(status);
 			if (!stillWanted) {
 				if (ok && ready()) {
-					// The owner may already be stopping. Still emit inputRemoved so
-					// FeedContext can finish its stopping transition.
 					sendDeleteRequest(streamId, protocol, true);
 				}
 				reply->deleteLater();
@@ -396,7 +397,8 @@ void MediamtxManager::sendDeleteRequest(const std::string &name, const StreamPro
 					const bool emitRemovedSignal) {
 	const QString qname = obs_helpers::fromStdString(name);
 	const QString encodedPathName = QString::fromLatin1(QUrl::toPercentEncoding(pathName(name, protocol)));
-	const QUrl requestUrl = QString("http://127.0.0.1:9997/v3/config/paths/delete/%1").arg(encodedPathName);
+	const QUrl requestUrl =
+		QStringLiteral("http://127.0.0.1:%1/v3/config/paths/delete/%2").arg(c_apiPort).arg(encodedPathName);
 
 	QNetworkRequest request(requestUrl);
 	request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
@@ -405,7 +407,7 @@ void MediamtxManager::sendDeleteRequest(const std::string &name, const StreamPro
 	QNetworkReply *reply = m_networkAccessManager->sendCustomRequest(request, "DELETE");
 	connect(reply, &QNetworkReply::finished, this, [this, reply, qname, emitRemovedSignal]() {
 		const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
-		if (reply->error() != QNetworkReply::NoError || !status.isValid() || status.toInt() / 100 != 2) {
+		if (reply->error() != QNetworkReply::NoError || !isHttpSuccess(status)) {
 			if (emitRemovedSignal) {
 				const QString error = reply->error() != QNetworkReply::NoError
 							      ? reply->errorString()
@@ -449,7 +451,9 @@ void MediamtxManager::pollInputAvailability() {
 	m_statusPollPending = true;
 	m_statusPollDirty = false;
 	const uint64_t generation = m_statusPollGeneration;
-	QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:9997/v3/paths/list?itemsPerPage=1000")));
+	QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:%1/v3/paths/list?itemsPerPage=%2")
+					     .arg(c_apiPort)
+					     .arg(c_pathsListPageSize)));
 	request.setTransferTimeout(c_inputStatusTimeoutMs);
 	QNetworkReply *const reply = m_networkAccessManager->get(request);
 	connect(reply, &QNetworkReply::finished, this, [this, reply, generation]() {
@@ -458,8 +462,7 @@ void MediamtxManager::pollInputAvailability() {
 		m_statusPollDirty = false;
 
 		const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
-		const bool httpOk =
-			reply->error() == QNetworkReply::NoError && status.isValid() && status.toInt() / 100 == 2;
+		const bool httpOk = reply->error() == QNetworkReply::NoError && isHttpSuccess(status);
 		if (!httpOk || generation != m_statusPollGeneration) {
 			reply->deleteLater();
 			if (recheck) {

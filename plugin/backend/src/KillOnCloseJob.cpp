@@ -15,8 +15,7 @@
 #endif
 
 #ifdef _WIN32
-namespace {
-bool currentProcessIsInJob() {
+bool KillOnCloseJob::currentProcessIsInJob() {
 	BOOL inJob = FALSE;
 	if (!IsProcessInJob(GetCurrentProcess(), nullptr, &inJob)) {
 		obs_log(LOG_WARNING, "IsProcessInJob failed (%lu)", GetLastError());
@@ -25,7 +24,7 @@ bool currentProcessIsInJob() {
 	return inJob == TRUE;
 }
 
-DWORD currentJobLimitFlags() {
+unsigned long KillOnCloseJob::currentJobLimitFlags() {
 	JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
 	if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr)) {
 		return 0;
@@ -33,7 +32,7 @@ DWORD currentJobLimitFlags() {
 	return info.BasicLimitInformation.LimitFlags;
 }
 
-HANDLE killOnCloseJob() {
+void *KillOnCloseJob::killOnCloseJobHandle() {
 	static const HANDLE job = []() -> HANDLE {
 		if (currentProcessIsInJob()) {
 			const DWORD flags = currentJobLimitFlags();
@@ -65,10 +64,9 @@ HANDLE killOnCloseJob() {
 	}();
 	return job;
 }
-} // namespace
 #endif
 
-void attachToKillOnCloseJob(QProcess *process) {
+void KillOnCloseJob::attach(QProcess *process) {
 	if (process == nullptr) {
 		return;
 	}
@@ -85,7 +83,7 @@ void attachToKillOnCloseJob(QProcess *process) {
 	}
 
 	QObject::connect(process, &QProcess::started, process, [process]() {
-		const HANDLE job = killOnCloseJob();
+		const HANDLE job = static_cast<HANDLE>(killOnCloseJobHandle());
 		if (job == nullptr) {
 			return;
 		}
@@ -115,12 +113,7 @@ void attachToKillOnCloseJob(QProcess *process) {
 #endif
 }
 
-namespace {
-constexpr int c_gracefulStopMs = 1500;
-constexpr int c_killWaitMs = 5000;
-} // namespace
-
-void requestProcessStop(QProcess *process) {
+void KillOnCloseJob::requestStop(QProcess *process) {
 #ifdef _WIN32
 	process->kill();
 #else
@@ -129,7 +122,7 @@ void requestProcessStop(QProcess *process) {
 #endif
 }
 
-void stopProcessAndWait(QProcess *process) {
+void KillOnCloseJob::stopAndWait(QProcess *process) {
 #ifndef _WIN32
 	process->terminate();
 	if (process->waitForFinished(c_gracefulStopMs)) {

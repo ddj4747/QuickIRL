@@ -11,14 +11,12 @@
 #include <chrono>
 #include <utility>
 
-namespace {
-bool hasControlChar(const QByteArray &value) {
+bool ObsControlRelay::hasControlChar(const QByteArray &value) {
 	return std::any_of(value.cbegin(), value.cend(), [](const char ch) {
 		const unsigned char byte = static_cast<unsigned char>(ch);
-		return byte < 0x20 || byte == 0x7f;
+		return byte < c_asciiMinPrintable || byte == c_asciiDel;
 	});
 }
-} // namespace
 
 ObsControlRelay::~ObsControlRelay() {
 	stop();
@@ -42,7 +40,9 @@ bool ObsControlRelay::start(const std::filesystem::path &certificate, const std:
 		return false;
 	}
 
-	m_server->new_task_queue = [] { return new httplib::ThreadPool(8, 64); };
+	m_server->new_task_queue = [] {
+		return new httplib::ThreadPool(c_httpBaseThreads, c_httpMaxThreads);
+	};
 	m_server->set_socket_options([](const socket_t sock) {
 		const int yes = 1;
 #ifdef _WIN32
@@ -52,11 +52,11 @@ bool ObsControlRelay::start(const std::filesystem::path &certificate, const std:
 #endif
 	});
 	m_server->set_tcp_nodelay(true);
-	m_server->set_read_timeout(5, 0);
-	m_server->set_write_timeout(5, 0);
-	m_server->set_payload_max_length(65536);
-	m_server->set_websocket_ping_interval(10);
-	m_server->set_websocket_max_missed_pongs(2);
+	m_server->set_read_timeout(c_httpTimeoutSec, 0);
+	m_server->set_write_timeout(c_httpTimeoutSec, 0);
+	m_server->set_payload_max_length(c_maxPayloadBytes);
+	m_server->set_websocket_ping_interval(c_wsPingIntervalSec);
+	m_server->set_websocket_max_missed_pongs(c_wsMaxMissedPongs);
 	m_server->set_pre_routing_handler([this](const httplib::Request &request, httplib::Response &response) {
 		const bool isObsConnection = request.path == "/_relay/obs";
 
@@ -98,8 +98,6 @@ void ObsControlRelay::handleConnection(httplib::ws::WebSocket &socket) {
 	{
 		const std::lock_guard<std::mutex> lock(m_mutex);
 
-		// A replacement must not reuse the writer count while the previous
-		// connection is waiting for its last send to finish.
 		if (!m_stopping && m_socket == nullptr && m_activeWriters == 0) {
 			m_socket = &socket;
 			accepted = true;
@@ -112,7 +110,7 @@ void ObsControlRelay::handleConnection(httplib::ws::WebSocket &socket) {
 	}
 
 	spdlog::info("OBS control connection established");
-	socket.set_read_timeout(1);
+	socket.set_read_timeout(c_wsReadTimeoutSec);
 	std::string message;
 
 	while (true) {
@@ -129,7 +127,7 @@ void ObsControlRelay::handleConnection(httplib::ws::WebSocket &socket) {
 			continue;
 		}
 
-		if (result != httplib::ws::ReadResult::Text || message.size() > 131072) {
+		if (result != httplib::ws::ReadResult::Text || message.size() > c_maxWsMessageBytes) {
 			break;
 		}
 
@@ -166,8 +164,8 @@ void ObsControlRelay::handleResponse(const std::string &message) {
 	const QJsonValue contentType = object.value(QStringLiteral("content_type"));
 
 	if (object.value(QStringLiteral("type")) != QStringLiteral("response") || !id.isString() ||
-	    !status.isDouble() || status.toDouble() != status.toInt() || status.toInt() < 200 || status.toInt() > 599 ||
-	    !body.isString() || !contentType.isString()) {
+	    !status.isDouble() || status.toDouble() != status.toInt() || status.toInt() < c_minHttpStatus ||
+	    status.toInt() > c_maxHttpStatus || !body.isString() || !contentType.isString()) {
 		return;
 	}
 
@@ -176,7 +174,8 @@ void ObsControlRelay::handleResponse(const std::string &message) {
 		QByteArray::fromBase64Encoding(encoded, QByteArray::AbortOnBase64DecodingErrors);
 	const QByteArray type = contentType.toString().toUtf8();
 
-	if (!decoded || decoded.decoded.size() > 65536 || type.size() > 256 || hasControlChar(type)) {
+	if (!decoded || static_cast<size_t>(decoded.decoded.size()) > c_maxPayloadBytes ||
+	    static_cast<size_t>(type.size()) > c_maxContentTypeLength || hasControlChar(type)) {
 		return;
 	}
 
@@ -202,7 +201,7 @@ void ObsControlRelay::handleResponse(const std::string &message) {
 
 void ObsControlRelay::forward(const httplib::Request &request, httplib::Response &response) {
 	if (request.method != "GET" && request.method != "POST") {
-		response.status = 405;
+		response.status = httplib::StatusCode::MethodNotAllowed_405;
 		return;
 	}
 
@@ -223,8 +222,8 @@ void ObsControlRelay::forward(const httplib::Request &request, httplib::Response
 
 	std::unique_lock<std::mutex> lock(m_mutex);
 
-	if (m_stopping || m_socket == nullptr || m_pending.size() >= 32) {
-		response.status = 503;
+	if (m_stopping || m_socket == nullptr || m_pending.size() >= c_maxPendingRequests) {
+		response.status = httplib::StatusCode::ServiceUnavailable_503;
 		return;
 	}
 
@@ -245,13 +244,13 @@ void ObsControlRelay::forward(const httplib::Request &request, httplib::Response
 
 	if (!sent) {
 		m_pending.erase(id);
-		response.status = 503;
+		response.status = httplib::StatusCode::ServiceUnavailable_503;
 		return;
 	}
 
-	if (!pending->changed.wait_for(lock, std::chrono::seconds(15), [&pending] { return pending->completed; })) {
+	if (!pending->changed.wait_for(lock, c_forwardTimeout, [&pending] { return pending->completed; })) {
 		m_pending.erase(id);
-		response.status = 504;
+		response.status = httplib::StatusCode::GatewayTimeout_504;
 		return;
 	}
 
@@ -269,7 +268,7 @@ std::vector<std::shared_ptr<ObsControlRelay::PendingRequest>> ObsControlRelay::d
 	toNotify.reserve(m_pending.size());
 	for (const auto &[fst, snd] : m_pending) {
 		if (!snd->completed) {
-			snd->status = 503;
+			snd->status = httplib::StatusCode::ServiceUnavailable_503;
 			snd->completed = true;
 			toNotify.push_back(snd);
 		}

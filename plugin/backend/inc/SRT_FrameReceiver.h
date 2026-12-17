@@ -91,8 +91,10 @@ struct ConvertedAudio {
 };
 
 struct ScaledBuffer {
-	uint8_t *data[4] = {nullptr, nullptr, nullptr, nullptr};
-	int lineSize[4] = {0, 0, 0, 0};
+	static constexpr int c_planeCount = 4;
+
+	uint8_t *data[c_planeCount] = {nullptr, nullptr, nullptr, nullptr};
+	int lineSize[c_planeCount] = {0, 0, 0, 0};
 	int width = 0;
 	int height = 0;
 	AVPixelFormat srcFormat = AV_PIX_FMT_NONE;
@@ -147,6 +149,27 @@ private:
 
 	enum class HwTransferMode : uint8_t { Probe, DirectMap, CopyTransfer };
 
+	enum class WorkerStage : uint8_t {
+		Starting,
+		OpeningStream,
+		ReadingPacket,
+		SendingVideoPacket,
+		RetryingVideoPacket,
+		ReceivingVideoFrame,
+		RecoveringVideoDecoder,
+		SwitchingToSoftwareDecoding,
+		TransferringVideoFrame,
+		OutputtingVideoToObs,
+		DecodingAudio,
+		RetryingAudioPacket,
+		ReceivingAudioFrame,
+		OutputtingAudioToObs,
+		ClosingStream,
+		ReleasingHardwareDevices,
+	};
+
+	static const char *workerStageName(WorkerStage stage);
+
 	void stopReceiver();
 	void closeStream();
 
@@ -190,6 +213,34 @@ private:
 	static constexpr int c_maxWidth = 4096;
 	static constexpr int c_maxHeight = 4096;
 	static constexpr int64_t c_maxPixels = 3840LL * 2160;
+	static constexpr int c_mingwEtimedout = -138;
+	static constexpr int c_frameBufferAlignment = 32;
+	static constexpr int c_yuv420PlaneCount = 3;
+	static constexpr uint64_t c_bitsPerByte = 8ULL;
+	static constexpr uint64_t c_nsPerSecond = 1'000'000'000ULL;
+	static constexpr int c_nsPerSecondInt = 1'000'000'000;
+	static constexpr uint64_t c_defaultVideoFrameNs = 33'333'333ULL;
+	static constexpr uint64_t c_bitrateSteadyWindowNs = 500'000'000ULL;
+	static constexpr uint64_t c_bitrateInitialWindowNs = 100'000'000ULL;
+	static constexpr uint64_t c_errorLogIntervalNs = 2'000'000'000ULL;
+	static constexpr uint64_t c_catchUpLogIntervalNs = 5'000'000'000ULL;
+	static constexpr int c_maxConsecutiveVideoErrors = 3;
+	static constexpr int c_maxVideoFlushesBeforeReopen = 2;
+	static constexpr int c_maxVideoReopensBeforeFallback = 2;
+	static constexpr int64_t c_maxClockDriftNs = 1'500'000'000LL;
+	static constexpr uint64_t c_audioLeadNs = 45'000'000ULL;
+	static constexpr int64_t c_lagToleranceNs = 20'000'000LL;
+	static constexpr int64_t c_maxBurstAheadNs = 140'000'000LL;
+	static constexpr uint64_t c_minVideoStepNs = 5'000'000ULL;
+	static constexpr uint64_t c_maxVideoStepNs = 80'000'000ULL;
+	static constexpr uint64_t c_obsResetJumpNs = 2'100'000'000ULL;
+	static constexpr uint64_t c_backwardsResetNs = 500'000'000ULL;
+	static constexpr int64_t c_rtspFallbackAnalyzeDurationUs = 500'000;
+	static constexpr const char *c_rtspTimeoutUs = "20000000";
+	static constexpr const char *c_srtLoopbackLatencyUs = "20000";
+	static constexpr const char *c_srtRemoteLatencyUs = "250000";
+	static constexpr const char *c_srtConnectTimeoutMs = "5000";
+	static constexpr const char *c_srtProbeSizeBytes = "8388608";
 
 	std::function<void(const obs_source_frame &)> m_frameCallback;
 	std::function<void(const obs_source_audio &)> m_audioCallback;
@@ -205,7 +256,7 @@ private:
 
 	std::atomic<bool> m_active{false};
 	std::atomic<bool> m_interruptStop{false};
-	std::atomic<const char *> m_workerStage{"starting"};
+	std::atomic<WorkerStage> m_workerStage{WorkerStage::Starting};
 	std::jthread m_frameReceiverThread{};
 	uint16_t m_port{0};
 
@@ -244,7 +295,7 @@ private:
 	uint64_t m_lastVideoObsTs = 0;
 	uint64_t m_lastAudioObsTs = 0;
 	int64_t m_lastVideoPtsNs = AV_NOPTS_VALUE;
-	uint64_t m_estimatedVideoFrameNs = 33333333ULL;
+	uint64_t m_estimatedVideoFrameNs = c_defaultVideoFrameNs;
 
 	int m_consecutiveVideoErrors = 0;
 	int m_videoFlushesSinceFrame = 0;

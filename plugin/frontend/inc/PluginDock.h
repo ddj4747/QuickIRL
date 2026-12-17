@@ -77,10 +77,18 @@ private:
 	static constexpr int STATUS_ICON_ROLE = Qt::UserRole + 1;
 	static constexpr int STATUS_ACTIVE_ROLE = Qt::UserRole + 2;
 	static constexpr int STATUS_REFRESH_INTERVAL_MS = 500;
+	static constexpr int SOURCES_REFRESH_DEBOUNCE_MS = 50;
 
 	static constexpr int ROW_MARGIN = 6;
 	static constexpr int ROW_ICON_SIZE = 16;
 	static constexpr int ROW_SPACING = 8;
+	static constexpr int ROW_VERTICAL_PADDING = 12;
+	static constexpr int MIN_ROW_HEIGHT = 28;
+	static constexpr int SWITCHER_ICON_SIZE = 14;
+	static constexpr int LIST_ICON_SIZE = 18;
+	static constexpr int TOOLBAR_ICON_SIZE = 16;
+	static constexpr int TOOLBAR_HEIGHT = 30;
+	static constexpr int FRAME_BORDER_WIDTH = 2;
 	static constexpr int STATUS_SECTION_PADDING = 8;
 	static constexpr int STATUS_SECTION_WIDTH = ROW_ICON_SIZE + 2 * STATUS_SECTION_PADDING;
 

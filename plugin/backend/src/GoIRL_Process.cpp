@@ -11,8 +11,6 @@
 #include <format>
 #include <util/bmem.h>
 
-static constexpr qsizetype c_maxStderrBufferBytes = 64 * 1024;
-
 GoIRL_Process::GoIRL_Process(const uint16_t port) : m_port(port) {
 	m_localSrtPort = PortForwarder::reserveUdpPort();
 }
@@ -20,7 +18,7 @@ GoIRL_Process::GoIRL_Process(const uint16_t port) : m_port(port) {
 GoIRL_Process::~GoIRL_Process() {
 	if (m_process != nullptr) {
 		(void)m_process->disconnect(this);
-		stopProcessAndWait(m_process);
+		KillOnCloseJob::stopAndWait(m_process);
 		m_process = nullptr;
 	}
 
@@ -65,7 +63,7 @@ void GoIRL_Process::startServer(const std::string &streamKey) {
 
 	m_stopRequested = false;
 	m_process = new QProcess(this);
-	attachToKillOnCloseJob(m_process);
+	KillOnCloseJob::attach(m_process);
 	connect(m_process, &QProcess::errorOccurred, this, &GoIRL_Process::onProcessErrorOccurred);
 	connect(m_process, &QProcess::finished, this, &GoIRL_Process::onProcessFinished);
 	connect(m_process, &QProcess::readyReadStandardOutput, this, [this]() {
@@ -106,7 +104,7 @@ void GoIRL_Process::stopServer() {
 	}
 
 	m_stopRequested = true;
-	requestProcessStop(m_process);
+	KillOnCloseJob::requestStop(m_process);
 }
 
 std::string GoIRL_Process::getStreamUrl(const std::string &publicAddress) {
@@ -195,7 +193,7 @@ void GoIRL_Process::onProcessFinished(const int exitCode, const QProcess::ExitSt
 
 void GoIRL_Process::terminateProcess() {
 	(void)m_process->disconnect(this);
-	stopProcessAndWait(m_process);
+	KillOnCloseJob::stopAndWait(m_process);
 	m_process->deleteLater();
 	m_process = nullptr;
 	m_stopRequested = false;

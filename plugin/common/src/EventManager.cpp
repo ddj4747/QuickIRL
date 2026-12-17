@@ -112,8 +112,6 @@ void EventManager::sendEvent(std::vector<QPointer<QObject>> &to, QEvent *event, 
 		QCoreApplication::postEvent(obj.data(), event->clone());
 	}
 
-	// Last object will use the not cloned object
-	// At least most of the time it will (probably) (most surely)
 	if (ownership) {
 		const auto &obj = targets.at(targets.size() - 1);
 		if (obj.isNull() || !QCoreApplication::instance()) {

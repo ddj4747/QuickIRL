@@ -79,7 +79,7 @@ public:
 		const int textWidth = option.fontMetrics.horizontalAdvance(index.data(Qt::DisplayRole).toString());
 		const int width =
 			ROW_MARGIN + ROW_ICON_SIZE + ROW_SPACING + textWidth + ROW_SPACING + STATUS_SECTION_WIDTH;
-		const int height = std::max(option.fontMetrics.height() + 12, 28);
+		const int height = std::max(option.fontMetrics.height() + ROW_VERTICAL_PADDING, MIN_ROW_HEIGHT);
 		return {width, height};
 	}
 };
@@ -113,7 +113,7 @@ PluginDock::PluginDock(QWidget *parent)
 	  m_sourcesRefreshTimer(new QTimer(this)) {
 	refreshCachedStatusIcons();
 	m_sourcesRefreshTimer->setSingleShot(true);
-	m_sourcesRefreshTimer->setInterval(50);
+	m_sourcesRefreshTimer->setInterval(SOURCES_REFRESH_DEBOUNCE_MS);
 	connect(m_sourcesRefreshTimer, &QTimer::timeout, this, &PluginDock::updateSourcesList);
 
 	m_toolbar->addSeparator();
@@ -142,7 +142,7 @@ PluginDock::PluginDock(QWidget *parent)
 	m_sceneSwitcherButton->setObjectName(QStringLiteral("sceneSwitcherToggleButton"));
 	m_sceneSwitcherButton->setCheckable(true);
 	m_sceneSwitcherButton->setFlat(true);
-	m_sceneSwitcherButton->setIconSize(QSize(14, 14));
+	m_sceneSwitcherButton->setIconSize(QSize(SWITCHER_ICON_SIZE, SWITCHER_ICON_SIZE));
 	m_sceneSwitcherButton->setIcon(streamStatusIcon(false));
 	m_sceneSwitcherButton->setText(QStringLiteral("Disabled"));
 	m_sceneSwitcherButton->setToolTip(QStringLiteral("Scene Switcher: Disabled (click to enable)"));
@@ -161,7 +161,7 @@ PluginDock::PluginDock(QWidget *parent)
 	m_moveUpSourceAction->setEnabled(false);
 
 	m_sourcesListWidget->setSelectionMode(QAbstractItemView::ExtendedSelection);
-	m_sourcesListWidget->setIconSize(QSize(18, 18));
+	m_sourcesListWidget->setIconSize(QSize(LIST_ICON_SIZE, LIST_ICON_SIZE));
 	m_sourcesListWidget->setFrameShape(QFrame::NoFrame);
 	m_sourcesListWidget->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
 	m_sourcesListWidget->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -176,12 +176,12 @@ PluginDock::PluginDock(QWidget *parent)
 	m_layout->addWidget(m_toolbar, 0);
 
 	m_toolbar->setObjectName("sourcesToolbar");
-	m_toolbar->setIconSize(QSize(16, 16));
+	m_toolbar->setIconSize(QSize(TOOLBAR_ICON_SIZE, TOOLBAR_ICON_SIZE));
 	m_toolbar->setFloatable(false);
 	m_toolbar->setMovable(false);
 	m_toolbar->setContentsMargins(0, 0, 0, 0);
 	m_toolbar->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-	m_toolbar->setFixedHeight(30);
+	m_toolbar->setFixedHeight(TOOLBAR_HEIGHT);
 
 	setObjectName(PLUGIN_DOCK_ID.c_str());
 
@@ -334,7 +334,6 @@ void PluginDock::updateSourcesList() {
 	m_sourcesListWidget->clear();
 
 	obs_enum_sources(
-		// ReSharper disable once CppParameterMayBeConstPtrOrRef
 		[](void *data, obs_source_t *source) -> bool {
 			PluginDock *dock = static_cast<PluginDock *>(data);
 			if (obs_source_removed(source)) {
@@ -405,7 +404,7 @@ void PluginDock::updateMinimumDockWidth() {
 	}
 
 	const QMargins margins = m_layout->contentsMargins();
-	contentWidth += margins.left() + margins.right() + 2;
+	contentWidth += margins.left() + margins.right() + FRAME_BORDER_WIDTH;
 
 	setMinimumWidth(contentWidth);
 }

@@ -14,6 +14,17 @@ public:
 	uint16_t localSrtPort() const override;
 
 private:
+	static constexpr uint16_t c_srtlaPort = 5000;
+	static constexpr uint16_t c_srtPort = 8890;
+	static constexpr uint16_t c_rtmpPort = 1935;
+	static constexpr uint16_t c_rtspPort = 8554;
+	static constexpr uint16_t c_rtpPort = 8000;
+	static constexpr uint16_t c_rtcpPort = 8001;
+	static constexpr uint16_t c_webRtcPort = 8889;
+	static constexpr uint16_t c_webRtcUdpPort = 8189;
+	static constexpr uint16_t c_moqPort = 8892;
+	static constexpr uint16_t c_moqQuicPort = 8893;
+
 	struct ConnectionPort {
 		uint16_t port;
 		PortForwarder::Protocol protocol;

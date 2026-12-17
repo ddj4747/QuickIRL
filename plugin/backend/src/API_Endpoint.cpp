@@ -19,15 +19,13 @@
 #include <util/platform.h>
 #include <util/bmem.h>
 
-namespace {
-bool constantTimeEquals(const std::string &a, const std::string &b) {
+bool API_Endpoint::constantTimeEquals(const std::string &a, const std::string &b) {
 	unsigned char hashA[SHA256_DIGEST_LENGTH] = {};
 	unsigned char hashB[SHA256_DIGEST_LENGTH] = {};
 	SHA256(reinterpret_cast<const unsigned char *>(a.data()), a.size(), hashA);
 	SHA256(reinterpret_cast<const unsigned char *>(b.data()), b.size(), hashB);
 	return CRYPTO_memcmp(hashA, hashB, SHA256_DIGEST_LENGTH) == 0 && a.size() == b.size();
 }
-} // namespace
 
 bool API_Endpoint::runOnUiThread(const std::function<void()> &function) {
 	if (getInstance().m_stopping.load()) {
@@ -146,9 +144,9 @@ bool API_Endpoint::start() {
 	}
 
 	m_server->set_tcp_nodelay(true);
-	m_server->set_read_timeout(5, 0);
-	m_server->set_write_timeout(5, 0);
-	m_server->set_keep_alive_timeout(5);
+	m_server->set_read_timeout(API_TIMEOUT_SECONDS, 0);
+	m_server->set_write_timeout(API_TIMEOUT_SECONDS, 0);
+	m_server->set_keep_alive_timeout(API_TIMEOUT_SECONDS);
 	m_server->set_payload_max_length(API_MAX_PAYLOAD_BYTES);
 
 	m_server->set_pre_routing_handler([this](const httplib::Request &req, httplib::Response &res) {
@@ -204,7 +202,7 @@ void API_Endpoint::stop() {
 
 		while (app && QThread::currentThread() == app->thread() && !m_httpExited.load()) {
 			QCoreApplication::processEvents();
-			QThread::msleep(1);
+			QThread::msleep(SHUTDOWN_POLL_INTERVAL_MS);
 		}
 
 		m_httpThread.join();
@@ -224,12 +222,12 @@ bool API_Endpoint::authorize(const httplib::Request &req, httplib::Response &res
 	}
 
 	if (!enabled) {
-		res.status = 403;
+		res.status = httplib::StatusCode::Forbidden_403;
 		return false;
 	}
 
 	if (accessKey.empty() || !constantTimeEquals(req.get_header_value("Authorization"), accessKey)) {
-		res.status = 401;
+		res.status = httplib::StatusCode::Unauthorized_401;
 		return false;
 	}
 
@@ -291,7 +289,7 @@ void API_Endpoint::registerEndpoints() const {
 		}
 
 		res.set_content(responseJson.dump(), "application/json");
-		res.status = 200;
+		res.status = httplib::StatusCode::OK_200;
 	});
 
 	m_server->Get("/getSceneList", [](const httplib::Request &, httplib::Response &res) {
@@ -320,7 +318,7 @@ void API_Endpoint::registerEndpoints() const {
 			    obs_source_release(currentScene);
 			    obs_frontend_source_list_free(&sceneList);
 		    })) {
-			res.status = 503;
+			res.status = httplib::StatusCode::ServiceUnavailable_503;
 			return;
 		}
 
@@ -330,12 +328,12 @@ void API_Endpoint::registerEndpoints() const {
 		}
 
 		res.set_content(responseJson.dump(), "application/json");
-		res.status = 200;
+		res.status = httplib::StatusCode::OK_200;
 	});
 
 	m_server->Post("/setActiveScene", [](const httplib::Request &req, httplib::Response &res) {
 		if (!req.has_param("sceneName")) {
-			res.status = 400;
+			res.status = httplib::StatusCode::BadRequest_400;
 			return;
 		}
 
@@ -343,34 +341,37 @@ void API_Endpoint::registerEndpoints() const {
 		obs_source_t *source = obs_get_source_by_name(sceneName.c_str());
 		if (!source || !obs_source_is_scene(source)) {
 			obs_source_release(source);
-			res.status = 400;
+			res.status = httplib::StatusCode::BadRequest_400;
 			return;
 		}
 
-		// Block until the switch happened so a following /getSceneList sees the new scene.
 		const bool switched = runOnUiThread([source] { obs_frontend_set_current_scene(source); });
 		obs_source_release(source);
-		res.status = switched ? 200 : 503;
+		res.status = switched ? httplib::StatusCode::OK_200 : httplib::StatusCode::ServiceUnavailable_503;
 	});
 
 	m_server->Post("/startStream", [](const httplib::Request &, httplib::Response &res) {
-		res.status = runOnUiThread([] { obs_frontend_streaming_start(); }) ? 200 : 503;
+		res.status = runOnUiThread([] { obs_frontend_streaming_start(); })
+				     ? httplib::StatusCode::OK_200
+				     : httplib::StatusCode::ServiceUnavailable_503;
 	});
 
 	m_server->Post("/stopStream", [](const httplib::Request &, httplib::Response &res) {
-		res.status = runOnUiThread([] { obs_frontend_streaming_stop(); }) ? 200 : 503;
+		res.status = runOnUiThread([] { obs_frontend_streaming_stop(); })
+				     ? httplib::StatusCode::OK_200
+				     : httplib::StatusCode::ServiceUnavailable_503;
 	});
 
 	m_server->Get("/streamState", [](const httplib::Request &, httplib::Response &res) {
 		bool streaming = false;
 		if (!runOnUiThread([&streaming] { streaming = obs_frontend_streaming_active(); })) {
-			res.status = 503;
+			res.status = httplib::StatusCode::ServiceUnavailable_503;
 			return;
 		}
 
 		const nlohmann::json responseJson = {{"status", streaming}};
 		res.set_content(responseJson.dump(), "application/json");
-		res.status = 200;
+		res.status = httplib::StatusCode::OK_200;
 	});
 
 	m_server->Get("/getPluginSources", [](const httplib::Request &, httplib::Response &res) {
@@ -413,6 +414,6 @@ void API_Endpoint::registerEndpoints() const {
 		}
 
 		res.set_content(responseJson.dump(), "application/json");
-		res.status = 200;
+		res.status = httplib::StatusCode::OK_200;
 	});
 }

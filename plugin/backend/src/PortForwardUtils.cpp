@@ -34,7 +34,6 @@ PortForwarder::PortForwarder(const uint16_t portNumber, const Protocol protocol)
 	  m_timer(new QTimer(this)),
 	  m_networkTimer(new QTimer(this)),
 	  m_availabilityRetryTimer(new QTimer(this)) {
-	// One worker: forward, renew and close for this port run in submission order.
 	m_upnpPool.setMaxThreadCount(1);
 
 	connect(m_timer, &QTimer::timeout, this, [this]() {
@@ -81,7 +80,6 @@ PortForwarder::~PortForwarder() {
 	}
 	s_availabilityCondition.notify_all();
 
-	// m_gateway is only set while a mapping may exist (a forward succeeded and no close ran since).
 	(void)tryClosePortUPnP();
 }
 
@@ -92,8 +90,6 @@ void PortForwarder::forward() {
 
 	const uint64_t generation = ++m_forwardGeneration;
 	(void)QtConcurrent::run(&m_upnpPool, [this, generation]() {
-		// Never block a QThreadPool worker waiting for another QThreadPool task (avoids pool starvation
-		// deadlock); tryForwardPortUPnP() reuses cachedGateway() or runs single-flight discovery directly.
 		if (!tryForwardPortUPnP()) {
 			QMetaObject::invokeMethod(
 				this,
@@ -109,7 +105,6 @@ void PortForwarder::forward() {
 		}
 
 		if (m_forwardGeneration.load() != generation) {
-			// close() or the destructor ran meanwhile: drop the mapping this task just created.
 			(void)tryClosePortUPnP();
 			return;
 		}
@@ -157,7 +152,6 @@ void PortForwarder::close() {
 		m_publicAddress.clear();
 	}
 
-	// Runs after any forward or renewal already queued for this port, without blocking the UI thread.
 	(void)QtConcurrent::run(&m_upnpPool, [this]() {
 		(void)tryClosePortUPnP();
 		std::lock_guard<std::mutex> stateLock(m_stateMutex);
@@ -184,7 +178,7 @@ std::optional<std::string> PortForwarder::publicAddress() const {
 }
 
 uint16_t PortForwarder::getAvailablePort() {
-	return 5000; // TODO implement this function
+	return DEFAULT_PORT;
 }
 
 bool PortForwarder::isForwardingPossible() {
@@ -203,7 +197,7 @@ void PortForwarder::waitForInitialAvailabilityCheck() {
 void PortForwarder::startNetworkMonitoring() {
 	m_networkInterfaces = networkInterfaces();
 	connect(m_networkTimer, &QTimer::timeout, this, &PortForwarder::checkNetworkInterfaces);
-	m_networkTimer->start(std::chrono::seconds(10));
+	m_networkTimer->start(NETWORK_POLL_INTERVAL);
 
 	if (QNetworkInformation::loadDefaultBackend()) {
 		QNetworkInformation *networkInformation = QNetworkInformation::instance();
@@ -326,7 +320,7 @@ uint16_t PortForwarder::reserveUdpPort(const uint16_t preferred) {
 		return preferred;
 	}
 
-	for (int attempt = 0; attempt < 32; ++attempt) {
+	for (int attempt = 0; attempt < MAX_UDP_PORT_BIND_ATTEMPTS; ++attempt) {
 		QUdpSocket socket;
 		if (!socket.bind(QHostAddress::AnyIPv4, 0, QAbstractSocket::DontShareAddress)) {
 			return 0;
@@ -378,11 +372,11 @@ const std::string &PortForwarder::mappingDescription() {
 
 std::optional<uint32_t> PortForwarder::queryLeaseDuration(const GatewayInfo &gateway, const std::string &port,
 							  const std::string &protocol) {
-	char intClient[40] = {};
-	char intPort[16] = {};
-	char desc[80] = {};
-	char enabled[16] = {};
-	char leaseDuration[32] = {};
+	char intClient[UPNP_IP_BUFFER_SIZE] = {};
+	char intPort[UPNP_PORT_BUFFER_SIZE] = {};
+	char desc[UPNP_DESC_BUFFER_SIZE] = {};
+	char enabled[UPNP_ENABLED_BUFFER_SIZE] = {};
+	char leaseDuration[UPNP_LEASE_BUFFER_SIZE] = {};
 
 	const int ret = UPNP_GetSpecificPortMappingEntry(gateway.controlUrl.c_str(), gateway.serviceType.c_str(),
 							 port.c_str(), protocol.c_str(), nullptr, intClient, intPort,
@@ -392,7 +386,7 @@ std::optional<uint32_t> PortForwarder::queryLeaseDuration(const GatewayInfo &gat
 	}
 
 	char *endPtr = nullptr;
-	const unsigned long parsed = std::strtoul(leaseDuration, &endPtr, 10);
+	const unsigned long parsed = std::strtoul(leaseDuration, &endPtr, DECIMAL_BASE);
 	if (endPtr == leaseDuration || (endPtr != nullptr && *endPtr != '\0')) {
 		return std::nullopt;
 	}
@@ -405,7 +399,8 @@ std::chrono::seconds PortForwarder::computeRenewInterval(const uint32_t leaseSec
 		return std::chrono::seconds(0);
 	}
 
-	const uint64_t threeQuarters = (static_cast<uint64_t>(leaseSeconds) * 3ULL) / 4ULL;
+	const uint64_t threeQuarters =
+		(static_cast<uint64_t>(leaseSeconds) * LEASE_RENEW_RATIO_NUM) / LEASE_RENEW_RATIO_DEN;
 	const uint64_t target = threeQuarters > 0 ? threeQuarters : std::max<uint64_t>(leaseSeconds / 2ULL, 1ULL);
 	const uint64_t clamped = std::clamp<uint64_t>(target, static_cast<uint64_t>(MIN_RENEW_INTERVAL.count()),
 						      static_cast<uint64_t>(MAX_RENEW_INTERVAL.count()));
@@ -451,8 +446,7 @@ bool PortForwarder::tryForwardWithGateway(const GatewayInfo &gateway) {
 			m_port.c_str(), effectiveLease, static_cast<long long>(renewInterval.count()));
 	}
 
-	// Query every time: the WAN address can change without any LAN interface change.
-	char externalIPAddress[40] = {0};
+	char externalIPAddress[UPNP_IP_BUFFER_SIZE] = {0};
 	std::string publicAddress;
 	const char *controlUrl = gateway.controlUrl.c_str();
 	if (UPNP_GetExternalIPAddress(controlUrl, gateway.serviceType.c_str(), externalIPAddress) ==
@@ -491,8 +485,6 @@ bool PortForwarder::tryForwardPortUPnP() {
 	bool found = false;
 	{
 		std::lock_guard<std::mutex> discoveryLock(s_discoveryMutex);
-		// Re-check cache after acquiring single-flight discovery mutex in case another
-		// forwarder just completed discovery.
 		if (const std::optional<GatewayInfo> cached = cachedGateway(); cached.has_value()) {
 			discovered = *cached;
 			found = true;
@@ -521,7 +513,7 @@ bool PortForwarder::tryForwardPortUPnP() {
 bool PortForwarder::discoverGateway(GatewayInfo &gateway, int *discoveryError) {
 	int error = UPNPDISCOVER_SUCCESS;
 
-	UPNPDev *devlist = upnpDiscover(2000, nullptr, nullptr, 0, 0, 2, &error);
+	UPNPDev *devlist = upnpDiscover(UPNP_DISCOVERY_DELAY_MS, nullptr, nullptr, 0, 0, UPNP_DISCOVERY_TTL, &error);
 	if (discoveryError) {
 		*discoveryError = error;
 	}
@@ -543,10 +535,10 @@ bool PortForwarder::discoverGateway(GatewayInfo &gateway, int *discoveryError) {
 
 	UPNPUrls urls{};
 	IGDdatas data{};
-	char address[64] = {0};
+	char address[UPNP_LAN_ADDRESS_BUFFER_SIZE] = {0};
 	const int status = UPNP_GetValidIGD(devlist, &urls, &data, address, sizeof(address));
 	freeUPNPDevlist(devlist);
-	if (status != 1) {
+	if (status != UPNP_VALID_IGD_STATUS) {
 		obs_log(LOG_INFO, "No valid Internet Gateway Device found.");
 		if (status != 0) {
 			FreeUPNPUrls(&urls);

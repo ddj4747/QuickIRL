@@ -101,7 +101,12 @@ private:
 	static constexpr int c_defaultSrtLatencyMs = 1000;
 	static constexpr int c_minSrtLatencyMs = 100;
 	static constexpr int c_maxSrtLatencyMs = 5000;
+	static constexpr int c_srtLatencyStepMs = 50;
 	static constexpr int c_qrKeyframeIntervalSec = 1;
+	static constexpr int c_qrRowOffsetAfterStreamUrl = 2;
+	static constexpr uint32_t c_defaultVideoWidth = 1280;
+	static constexpr uint32_t c_defaultVideoHeight = 720;
+	static constexpr int c_videoWidthShift = 32;
 	static constexpr const char *c_qrNamePrefix = "pluginSourceQr";
 
 	static void deleteOnOwningThread(QObject *object);
@@ -122,13 +127,13 @@ private:
 		uint64_t generation{0};
 	};
 
-	// Wraps a handler slot so it only runs while this source is alive and the handler is still current.
 	template<typename... Args> auto guarded(void (PluginSource::*method)(Args...));
 	template<typename Handler> void connectHandlerSignals(Handler *handler);
 
 	obs_source_t *m_source = nullptr;
 	std::shared_ptr<Lifetime> m_lifetime{std::make_shared<Lifetime>()};
-	std::atomic<uint64_t> m_videoSize{(1280ULL << 32) | 720ULL};
+	std::atomic<uint64_t> m_videoSize{(static_cast<uint64_t>(c_defaultVideoWidth) << c_videoWidthShift) |
+					  c_defaultVideoHeight};
 	bool m_activated{false};
 	bool m_running{false};
 	bool m_destroying{false};

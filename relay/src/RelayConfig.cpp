@@ -13,10 +13,6 @@
 #include <string>
 #include <utility>
 
-namespace {
-constexpr qint64 c_maxConfigBytes = 64 * 1024;
-}
-
 bool RelayConfig::load(const QString &directory, RelayConfig &config, QString &error) {
 	const QDir configDir(directory);
 
@@ -114,9 +110,11 @@ ports:
 				return false;
 			}
 
-			if (!integerPattern.match(value).hasMatch() || !ok || port == 0 || port > 65535) {
-				error = QStringLiteral("Port '%1' must be an integer between 1 and 65535 in %2")
-						.arg(QString::fromStdString(name), path);
+			if (!integerPattern.match(value).hasMatch() || !ok || port == 0 || port > c_maxPort) {
+				error = QStringLiteral("Port '%1' must be an integer between 1 and %2 in %3")
+						.arg(QString::fromStdString(name))
+						.arg(c_maxPort)
+						.arg(path);
 				return false;
 			}
 
@@ -132,16 +130,16 @@ ports:
 		return false;
 	}
 
-	const std::array<std::pair<const char *, uint16_t>, 8> tcpPorts = {{
+	const auto tcpPorts = std::to_array<std::pair<const char *, uint16_t>>({
 		{"api", parsed.apiPort},
 		{"obs_control", parsed.obsControlPort},
-		{"srtla_srt", parsed.srtlaSrtPort}, // go-irl broker control on loopback
+		{"srtla_srt", parsed.srtlaSrtPort},
 		{"rtsp", parsed.rtspPort},
 		{"rtmp", parsed.rtmpPort},
 		{"webrtc", parsed.webRtcPort},
 		{"moq", parsed.moqPort},
 		{"media_api", parsed.mediaApiPort},
-	}};
+	});
 	std::map<uint16_t, const char *> usedTcp;
 	for (const auto &[name, port] : tcpPorts) {
 		const auto [it, inserted] = usedTcp.emplace(port, name);
@@ -153,7 +151,7 @@ ports:
 		}
 	}
 
-	const std::array<std::pair<const char *, uint16_t>, 8> udpPorts = {{
+	const auto udpPorts = std::to_array<std::pair<const char *, uint16_t>>({
 		{"srtla", parsed.srtlaPort},
 		{"srtla_srt", parsed.srtlaSrtPort},
 		{"srt", parsed.srtPort},
@@ -162,7 +160,7 @@ ports:
 		{"webrtc_udp", parsed.webRtcUdpPort},
 		{"moq", parsed.moqPort},
 		{"moq_quic", parsed.moqQuicPort},
-	}};
+	});
 	std::map<uint16_t, const char *> usedUdp;
 	for (const auto &[name, port] : udpPorts) {
 		const auto [it, inserted] = usedUdp.emplace(port, name);

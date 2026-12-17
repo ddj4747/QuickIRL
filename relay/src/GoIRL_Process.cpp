@@ -13,8 +13,6 @@
 #include <unistd.h>
 #endif
 
-static constexpr qsizetype c_maxOutputBufferBytes = 64 * 1024;
-
 GoIRL_Process::GoIRL_Process(const uint16_t port, const uint16_t srtPort, const QString &executablePath)
 	: m_executablePath(executablePath),
 	  m_port(port),
@@ -100,8 +98,6 @@ void GoIRL_Process::stopServer() {
 	}
 
 	m_stopRequested = true;
-	// Each process owns one registration. The broker it may have spawned
-	// serves other feeds too and exits after its last registration goes away.
 	process_stop::request(m_process);
 }
 

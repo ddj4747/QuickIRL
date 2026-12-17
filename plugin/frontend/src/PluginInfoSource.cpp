@@ -8,11 +8,13 @@
 #include <optional>
 #include <string_view>
 
-vec4 straightColor(const uint32_t color, const int opacity) {
-	const float alpha = static_cast<float>(std::clamp(opacity, 0, 100)) / 100.0f;
+vec4 PluginInfoSource::straightColor(const uint32_t color, const int opacity) {
+	const float alpha =
+		static_cast<float>(std::clamp(opacity, kMinOpacity, kMaxOpacity)) / static_cast<float>(kMaxOpacity);
 	vec4 result;
-	vec4_set(&result, static_cast<float>(color & 0xFFu) / 255.0f, static_cast<float>((color >> 8) & 0xFFu) / 255.0f,
-		 static_cast<float>((color >> 16) & 0xFFu) / 255.0f, alpha);
+	vec4_set(&result, static_cast<float>(color & kColorChannelMask) / kMaxColorChannel,
+		 static_cast<float>((color >> kGreenChannelShift) & kColorChannelMask) / kMaxColorChannel,
+		 static_cast<float>((color >> kBlueChannelShift) & kColorChannelMask) / kMaxColorChannel, alpha);
 	return result;
 }
 
@@ -42,7 +44,7 @@ void PluginInfoSource::setFontDefaults(obs_data_t *settings) {
 	obs_data_t *font = obs_data_create();
 	obs_data_set_default_string(font, "face", "Arial");
 	obs_data_set_default_string(font, "style", "Regular");
-	obs_data_set_default_int(font, "size", 48);
+	obs_data_set_default_int(font, "size", kDefaultFontSize);
 	obs_data_set_default_int(font, "flags", 0);
 	obs_data_set_default_obj(settings, "font", font);
 	obs_data_release(font);
@@ -126,7 +128,8 @@ void PluginInfoSource::loadIcon() {
 		uint32_t paddedHeight = 0;
 		std::vector<uint8_t> alpha;
 	};
-	std::array<PendingAlpha, 5> pending{};
+
+	std::array<PendingAlpha, kQualityLevelCount> pending{};
 
 	for (int level = 0; level < static_cast<int>(m_iconTextures.size()); ++level) {
 		const std::string fileName = std::format("quality-{}.png", level);
@@ -161,7 +164,8 @@ void PluginInfoSource::loadIcon() {
 			uint8_t *const destRow =
 				dst.alpha.data() + static_cast<size_t>(row + kIconPadding) * paddedWidth + kIconPadding;
 			for (uint32_t col = 0; col < width; ++col) {
-				destRow[col] = scanLine[static_cast<size_t>(col) * 4 + 3];
+				destRow[col] =
+					scanLine[static_cast<size_t>(col) * kRgbaBytesPerPixel + kRgbaAlphaOffset];
 			}
 		}
 	}
@@ -291,8 +295,9 @@ void PluginInfoSource::tickStats(const float seconds, const bool force) {
 		trackedName.empty() ? std::nullopt : PluginSource::statsForName(trackedName);
 	const bool hasStats = stats.has_value();
 	const uint64_t bitrate = hasStats ? stats->bitrate : 0ULL;
-	const int level =
-		hasStats ? std::clamp(qualityBars(stats->bitrate, stats->width, stats->height, stats->codec), 0, 4) : 0;
+	const int level = hasStats ? std::clamp(qualityBars(stats->bitrate, stats->width, stats->height, stats->codec),
+						0, kMaxQualityLevel)
+				   : 0;
 
 	const bool hadCachedStats = m_hasCachedStats.load();
 	const bool changed = force || hasStats != hadCachedStats || bitrate != m_cachedBitrate || m_shownText.empty();
@@ -333,26 +338,26 @@ std::string PluginInfoSource::formatBitrate(const uint64_t bitsPerSecond, const 
 	case BitrateFormat::Bits:
 		return std::format("{} bps", bitsPerSecond);
 	case BitrateFormat::Kilobits:
-		return std::format("{:.1f} kbps", static_cast<double>(bitsPerSecond) / 1000.0);
+		return std::format("{:.1f} kbps", static_cast<double>(bitsPerSecond) / kBitsPerKilobit);
 	case BitrateFormat::Megabits:
-		return std::format("{:.2f} Mbps", static_cast<double>(bitsPerSecond) / 1000000.0);
+		return std::format("{:.2f} Mbps", static_cast<double>(bitsPerSecond) / kBitsPerMegabit);
 	case BitrateFormat::Bytes:
-		return std::format("{} B/s", bitsPerSecond / 8);
+		return std::format("{} B/s", bitsPerSecond / kBitsPerByte);
 	case BitrateFormat::Kilobytes:
-		return std::format("{:.1f} KB/s", static_cast<double>(bitsPerSecond) / 8000.0);
+		return std::format("{:.1f} KB/s", static_cast<double>(bitsPerSecond) / kBitsPerKilobyte);
 	case BitrateFormat::Megabytes:
-		return std::format("{:.2f} MB/s", static_cast<double>(bitsPerSecond) / 8000000.0);
+		return std::format("{:.2f} MB/s", static_cast<double>(bitsPerSecond) / kBitsPerMegabyte);
 	case BitrateFormat::Auto:
 		break;
 	}
 
-	if (bitsPerSecond >= 10000000ULL) {
-		return std::format("{:.0f} Mbps", static_cast<double>(bitsPerSecond) / 1000000.0);
+	if (bitsPerSecond >= kAutoMbpsHighThreshold) {
+		return std::format("{:.0f} Mbps", static_cast<double>(bitsPerSecond) / kBitsPerMegabit);
 	}
-	if (bitsPerSecond >= 1000000ULL) {
-		return std::format("{:.1f} Mbps", static_cast<double>(bitsPerSecond) / 1000000.0);
+	if (bitsPerSecond >= kAutoMbpsThreshold) {
+		return std::format("{:.1f} Mbps", static_cast<double>(bitsPerSecond) / kBitsPerMegabit);
 	}
-	return std::format("{} kbps", (bitsPerSecond + 500ULL) / 1000ULL);
+	return std::format("{} kbps", (bitsPerSecond + kKbpsRoundingOffset) / kBitsPerKilobitInt);
 }
 
 std::string PluginInfoSource::formatCurrentText(const std::string &trackedName, const bool showSourceName,
@@ -379,21 +384,21 @@ std::string PluginInfoSource::formatCurrentText(const std::string &trackedName, 
 double PluginInfoSource::codecBitrateFactor(const int codecId) {
 	switch (static_cast<AVCodecID>(codecId)) {
 	case AV_CODEC_ID_AV1:
-		return 0.50;
+		return kAv1BitrateFactor;
 	case AV_CODEC_ID_VP9:
-		return 0.65;
+		return kVp9BitrateFactor;
 	case AV_CODEC_ID_HEVC:
-		return 0.70;
+		return kHevcBitrateFactor;
 	case AV_CODEC_ID_H264:
-		return 1.0;
+		return kH264BitrateFactor;
 	case AV_CODEC_ID_VP8:
-		return 1.10;
+		return kVp8BitrateFactor;
 	case AV_CODEC_ID_MPEG4:
-		return 1.60;
+		return kMpeg4BitrateFactor;
 	case AV_CODEC_ID_MJPEG:
-		return 6.0;
+		return kMjpegBitrateFactor;
 	default:
-		return 1.0;
+		return kH264BitrateFactor;
 	}
 }
 
@@ -403,20 +408,19 @@ int PluginInfoSource::qualityBars(const uint64_t bitsPerSecond, const uint32_t w
 		return 0;
 	}
 
-	constexpr double kHealthyBitsPerPixel = 0.1 * 30.0;
 	const double pixels = static_cast<double>(width) * static_cast<double>(height);
 	const double ratio =
 		(static_cast<double>(bitsPerSecond) / pixels) / (kHealthyBitsPerPixel * codecBitrateFactor(codecId));
-	if (ratio >= 1.0) {
-		return 4;
+	if (ratio >= kQualityRatioExcellent) {
+		return kQualityBarsExcellent;
 	}
-	if (ratio >= 0.70) {
-		return 3;
+	if (ratio >= kQualityRatioGood) {
+		return kQualityBarsGood;
 	}
-	if (ratio >= 0.50) {
-		return 2;
+	if (ratio >= kQualityRatioFair) {
+		return kQualityBarsFair;
 	}
-	return 1;
+	return kQualityBarsPoor;
 }
 
 bool PluginInfoSource::shouldDrawIcon() const {
@@ -437,7 +441,7 @@ PluginInfoSource::IconPlacement PluginInfoSource::iconPlacement(const uint32_t t
 	const uint32_t paddedWidth = maskWidth + kIconPadding * 2;
 	placement.height = std::max(1u, textHeight * paddedWidth / maskWidth);
 	placement.width = placement.height;
-	placement.gap = std::max(4u, textHeight / 6u);
+	placement.gap = std::max(kMinIconGap, textHeight / kIconGapDivisor);
 	placement.offsetY = textHeight > placement.height ? (textHeight - placement.height) / 2u : 0u;
 	return placement;
 }
@@ -504,12 +508,7 @@ void PluginInfoSource::drawBackground(const uint32_t width, const uint32_t heigh
 		return;
 	}
 
-	const float alpha = static_cast<float>(std::clamp(m_backgroundOpacity, 0, 100)) / 100.0f;
-	const float red = static_cast<float>(m_backgroundColor & 0xFFu) / 255.0f;
-	const float green = static_cast<float>((m_backgroundColor >> 8) & 0xFFu) / 255.0f;
-	const float blue = static_cast<float>((m_backgroundColor >> 16) & 0xFFu) / 255.0f;
-	vec4 color;
-	vec4_set(&color, red, green, blue, alpha);
+	const vec4 color = straightColor(m_backgroundColor, m_backgroundOpacity);
 
 	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
 	gs_effect_set_vec4(gs_effect_get_param_by_name(solid, "color"), &color);
@@ -609,25 +608,27 @@ obs_properties_t *PluginInfoSource::OnGetProperties(void *data) {
 	obs_properties_t *textProps = obs_properties_create();
 	obs_properties_add_font(textProps, "font", "Font");
 	obs_properties_add_color(textProps, "color", "Text color");
-	obs_properties_add_int_slider(textProps, "opacity", "Text opacity", 0, 100, 1);
+	obs_properties_add_int_slider(textProps, "opacity", "Text opacity", kMinOpacity, kMaxOpacity, 1);
 	obs_property_t *outline = obs_properties_add_bool(textProps, "outline", "Outline");
 	obs_property_set_modified_callback(outline, onOutlineChanged);
-	obs_properties_add_int_slider(textProps, "outline_size", "Outline size", 1, 20, 1);
+	obs_properties_add_int_slider(textProps, "outline_size", "Outline size", kMinOutlineSize, kMaxTextOutlineSize,
+				      1);
 	obs_properties_add_color(textProps, "outline_color", "Outline color");
-	obs_properties_add_int_slider(textProps, "outline_opacity", "Outline opacity", 0, 100, 1);
+	obs_properties_add_int_slider(textProps, "outline_opacity", "Outline opacity", kMinOpacity, kMaxOpacity, 1);
 	obs_properties_add_color(textProps, "bk_color", "Background color");
-	obs_properties_add_int_slider(textProps, "bk_opacity", "Background opacity", 0, 100, 1);
+	obs_properties_add_int_slider(textProps, "bk_opacity", "Background opacity", kMinOpacity, kMaxOpacity, 1);
 	setOutlineFieldsVisible(textProps, outlineEnabled);
 	obs_properties_add_group(props, "TextStyle", "Text", OBS_GROUP_NORMAL, textProps);
 
 	obs_properties_t *iconProps = obs_properties_create();
 	obs_properties_add_color(iconProps, "IconColor", "Color");
-	obs_properties_add_int_slider(iconProps, "IconOpacity", "Opacity", 0, 100, 1);
+	obs_properties_add_int_slider(iconProps, "IconOpacity", "Opacity", kMinOpacity, kMaxOpacity, 1);
 	obs_property_t *iconOutline = obs_properties_add_bool(iconProps, "IconOutline", "Outline");
 	obs_property_set_modified_callback(iconOutline, onIconOutlineChanged);
-	obs_properties_add_int_slider(iconProps, "IconOutlineSize", "Outline size", 1, 10, 1);
+	obs_properties_add_int_slider(iconProps, "IconOutlineSize", "Outline size", kMinOutlineSize,
+				      kMaxIconOutlineSize, 1);
 	obs_properties_add_color(iconProps, "IconOutlineColor", "Outline color");
-	obs_properties_add_int_slider(iconProps, "IconOutlineOpacity", "Outline opacity", 0, 100, 1);
+	obs_properties_add_int_slider(iconProps, "IconOutlineOpacity", "Outline opacity", kMinOpacity, kMaxOpacity, 1);
 	setIconOutlineFieldsVisible(iconProps, iconOutlineEnabled);
 	obs_properties_add_group(props, "IconStyle", "Icon", OBS_GROUP_NORMAL, iconProps);
 
@@ -639,20 +640,20 @@ void PluginInfoSource::OnGetDefaults(obs_data_t *settings) {
 	obs_data_set_default_bool(settings, "ShowSourceName", true);
 	obs_data_set_default_string(settings, "BitrateFormat", "auto");
 	setFontDefaults(settings);
-	obs_data_set_default_int(settings, "color", 0xFFFFFF);
-	obs_data_set_default_int(settings, "opacity", 100);
+	obs_data_set_default_int(settings, "color", kDefaultColor);
+	obs_data_set_default_int(settings, "opacity", kMaxOpacity);
 	obs_data_set_default_bool(settings, "outline", true);
-	obs_data_set_default_int(settings, "outline_size", 2);
+	obs_data_set_default_int(settings, "outline_size", kDefaultOutlineSize);
 	obs_data_set_default_int(settings, "outline_color", 0);
-	obs_data_set_default_int(settings, "outline_opacity", 100);
+	obs_data_set_default_int(settings, "outline_opacity", kMaxOpacity);
 	obs_data_set_default_int(settings, "bk_color", 0);
-	obs_data_set_default_int(settings, "bk_opacity", 0);
-	obs_data_set_default_int(settings, "IconColor", 0xFFFFFF);
-	obs_data_set_default_int(settings, "IconOpacity", 100);
+	obs_data_set_default_int(settings, "bk_opacity", kMinOpacity);
+	obs_data_set_default_int(settings, "IconColor", kDefaultColor);
+	obs_data_set_default_int(settings, "IconOpacity", kMaxOpacity);
 	obs_data_set_default_bool(settings, "IconOutline", true);
-	obs_data_set_default_int(settings, "IconOutlineSize", 2);
+	obs_data_set_default_int(settings, "IconOutlineSize", kDefaultOutlineSize);
 	obs_data_set_default_int(settings, "IconOutlineColor", 0);
-	obs_data_set_default_int(settings, "IconOutlineOpacity", 100);
+	obs_data_set_default_int(settings, "IconOutlineOpacity", kMaxOpacity);
 }
 
 void PluginInfoSource::OnUpdate(void *data, obs_data_t *settings) {

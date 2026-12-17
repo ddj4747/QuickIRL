@@ -76,6 +76,15 @@ private:
 	void updateStatusTimerState();
 	void terminateProcess();
 	void cleanupProcess();
+	static constexpr int c_inputStatusPollMs = 1000;
+	static constexpr int c_inputStatusTimeoutMs = 2000;
+	static constexpr int c_apiRequestTimeoutMs = 5000;
+	static constexpr qsizetype c_maxOutputBufferBytes = 64 * 1024;
+	static constexpr int c_pathsListPageSize = 1000;
+	static constexpr int c_httpStatusClassDivisor = 100;
+	static constexpr int c_httpSuccessClass = 2;
+
+	static bool isHttpSuccess(const QVariant &status);
 	static QString pathName(const std::string &streamId, StreamProtocol protocol);
 	void pollInputAvailability();
 
@@ -89,7 +98,6 @@ private:
 	std::map<std::string, TrackedInput> m_inputs;
 	std::unordered_set<std::string> m_inFlightAdds;
 	QTimer *m_inputStatusTimer{nullptr};
-	// A late API reply from an exited process must never change a replacement feed.
 	uint64_t m_processGeneration{0};
 	uint64_t m_statusPollGeneration{0};
 	bool m_statusPollPending{false};

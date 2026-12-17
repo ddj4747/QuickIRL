@@ -35,6 +35,8 @@ signals:
 	void serverError(ServerError error);
 
 private:
+	static constexpr qsizetype c_maxStderrBufferBytes = 64 * 1024;
+
 	void onProcessErrorOccurred(QProcess::ProcessError error);
 	void onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
 	void readProcessError();

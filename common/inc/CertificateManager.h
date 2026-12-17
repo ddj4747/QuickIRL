@@ -36,6 +36,13 @@ private:
 	static constexpr long CERTIFICATE_LIFETIME_SECONDS = 60L * 60 * 24 * 30;
 	static constexpr time_t CERTIFICATE_MINIMAL_TIME_LEFT_SECONDS = 60 * 10;
 	static constexpr int SERIAL_NUMBER_BITS = 64;
+	static constexpr size_t OPENSSL_ERROR_BUFFER_SIZE = 256;
+	static constexpr int HEX_BYTE_WIDTH = 2;
+	static constexpr size_t TEMP_SUFFIX_RANDOM_BYTES = 16;
+#ifndef _WIN32
+	static constexpr unsigned int PRIVATE_KEY_FILE_MODE = 0600;
+	static constexpr unsigned int CERTIFICATE_FILE_MODE = 0644;
+#endif
 
 	using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
 	using X509Ptr = std::unique_ptr<X509, decltype(&X509_free)>;

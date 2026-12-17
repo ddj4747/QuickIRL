@@ -23,11 +23,11 @@ PluginWebPanelWindow::PluginWebPanelWindow(QWidget *parent)
 	  m_qrLabel(new QLabel(this)) {
 
 	setWindowTitle(QStringLiteral("%1 Web Panel").arg(PLUGIN_DISPLAY_NAME));
-	setMinimumWidth(700);
-	setMinimumHeight(600);
+	setMinimumWidth(c_minWindowWidth);
+	setMinimumHeight(c_minWindowHeight);
 
-	m_mainLayout->setContentsMargins(12, 12, 12, 12);
-	m_mainLayout->setSpacing(12);
+	m_mainLayout->setContentsMargins(c_layoutMargin, c_layoutMargin, c_layoutMargin, c_layoutMargin);
+	m_mainLayout->setSpacing(c_layoutSpacing);
 
 	m_accessKeyEdit->setReadOnly(true);
 
@@ -35,11 +35,11 @@ PluginWebPanelWindow::PluginWebPanelWindow(QWidget *parent)
 	m_qrLabel->setFrameShape(QFrame::StyledPanel);
 	m_qrLabel->setFrameShadow(QFrame::Sunken);
 	m_qrLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
-	m_qrLabel->setMinimumSize(240, 240);
+	m_qrLabel->setMinimumSize(c_minQrSize, c_minQrSize);
 	m_qrLabel->installEventFilter(this);
 
 	auto *keyLayout = new QHBoxLayout();
-	keyLayout->setSpacing(8);
+	keyLayout->setSpacing(c_keyRowSpacing);
 	keyLayout->addWidget(m_accessKeyEdit, 1);
 	keyLayout->addWidget(m_copyButton);
 	keyLayout->addWidget(m_generateButton);

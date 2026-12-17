@@ -23,7 +23,7 @@
 
 PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	: QWidget(parent, Qt::Window),
-	  m_sourcePartitionSelector(new SourcePartitionSelector(this, 0, 10000)),
+	  m_sourcePartitionSelector(new SourcePartitionSelector(this, 0, c_defaultMaxBitrate)),
 	  m_partitionScrollArea(new QScrollArea(this)),
 	  m_partitionScrollContent(new QWidget(this)),
 	  m_partitionSettingsLayout(new QVBoxLayout(m_partitionScrollContent)),
@@ -34,12 +34,13 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 
 	setWindowTitle(QStringLiteral("%1 Settings").arg(PLUGIN_DISPLAY_NAME));
 
-	m_mainLayout->setContentsMargins(12, 12, 12, 12);
-	m_mainLayout->setSpacing(12);
+	m_mainLayout->setContentsMargins(c_mainLayoutMargin, c_mainLayoutMargin, c_mainLayoutMargin,
+					 c_mainLayoutMargin);
+	m_mainLayout->setSpacing(c_mainLayoutSpacing);
 	m_mainLayout->setAlignment(Qt::AlignTop);
 
-	m_partitionSettingsLayout->setContentsMargins(0, 0, 4, 0);
-	m_partitionSettingsLayout->setSpacing(8);
+	m_partitionSettingsLayout->setContentsMargins(0, 0, c_smallSpacing, 0);
+	m_partitionSettingsLayout->setSpacing(c_groupSpacing);
 	m_partitionSettingsLayout->setAlignment(Qt::AlignTop);
 
 	m_partitionScrollArea->setWidget(m_partitionScrollContent);
@@ -58,9 +59,9 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	QRadioButton *const relayButton = new QRadioButton(QStringLiteral("Relay server"), connectionGroup);
 	QRadioButton *const portForwardingButton = new QRadioButton(QStringLiteral("Port forwarding"), connectionGroup);
 
-	connectionMethods->addButton(upnpButton, 0);
-	connectionMethods->addButton(relayButton, 1);
-	connectionMethods->addButton(portForwardingButton, 2);
+	connectionMethods->addButton(upnpButton, static_cast<int>(ConnectionMethodId::Upnp));
+	connectionMethods->addButton(relayButton, static_cast<int>(ConnectionMethodId::Relay));
+	connectionMethods->addButton(portForwardingButton, static_cast<int>(ConnectionMethodId::PortForwarding));
 	connectionLayout->addWidget(upnpButton);
 	QLabel *const upnpUnavailable =
 		new QLabel(QStringLiteral("UPnP is unavailable. Enable it on your router or configure a relay server."),
@@ -98,7 +99,7 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	m_savedRelayUrl = QString::fromUtf8(obs_data_get_string(settings, "relayServerUrl"));
 	m_savedRelayApiKey = QString::fromUtf8(obs_data_get_string(settings, "relayServerApiKey"));
 	m_refreshSourcesTimer->setSingleShot(true);
-	m_refreshSourcesTimer->setInterval(750);
+	m_refreshSourcesTimer->setInterval(c_refreshSourcesDebounceMs);
 	connect(m_refreshSourcesTimer, &QTimer::timeout, this, &PluginSource::refreshConnections);
 	relayAddress->setText(QString::fromUtf8(obs_data_get_string(settings, "relayServerUrl")));
 	relayApiKey->setText(QString::fromUtf8(obs_data_get_string(settings, "relayServerApiKey")));
@@ -144,15 +145,19 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 				return;
 			}
 
-			const char *const method = id == 0 ? "upnp" : (id == 1 ? "relay" : "port_forwarding");
+			const auto selectedMethod = static_cast<ConnectionMethodId>(id);
+			const char *const method =
+				selectedMethod == ConnectionMethodId::Upnp
+					? "upnp"
+					: (selectedMethod == ConnectionMethodId::Relay ? "relay" : "port_forwarding");
 			obs_data_set_string(settings, "connectionMethod", method);
 			relaySettings->setVisible(relayButton->isChecked());
-			manualForwardingUnavailable->setVisible(id == 2);
+			manualForwardingUnavailable->setVisible(selectedMethod == ConnectionMethodId::PortForwarding);
 			saveConnectionSettings();
 		});
 	m_relaySettingsSaveTimer = new QTimer(generalTab);
 	m_relaySettingsSaveTimer->setSingleShot(true);
-	m_relaySettingsSaveTimer->setInterval(500);
+	m_relaySettingsSaveTimer->setInterval(c_relaySettingsSaveDebounceMs);
 	connect(m_relaySettingsSaveTimer, &QTimer::timeout, this, [this]() {
 		if (PluginFrontend::isRunning()) {
 			saveConnectionSettings();
@@ -185,55 +190,57 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	connect(relayApiKey, &QLineEdit::editingFinished, this, saveRelaySettings);
 
 	m_availabilityTimer = new QTimer(generalTab);
-	m_availabilityTimer->setInterval(std::chrono::seconds(1));
+	m_availabilityTimer->setInterval(c_availabilityPollIntervalMs);
 	connect(m_availabilityTimer, &QTimer::timeout, this, [this]() {
 		if (m_refreshAvailability) {
 			m_refreshAvailability();
 		}
 	});
 
-	// Scene Switcher tab
 	QVBoxLayout *const sceneSwitcherLayout = new QVBoxLayout(sceneSwitcherTab);
-	sceneSwitcherLayout->setContentsMargins(10, 10, 10, 10);
-	sceneSwitcherLayout->setSpacing(10);
+	sceneSwitcherLayout->setContentsMargins(c_tabLayoutMargin, c_tabLayoutMargin, c_tabLayoutMargin,
+						c_tabLayoutMargin);
+	sceneSwitcherLayout->setSpacing(c_tabLayoutSpacing);
 
 	QGroupBox *const switcherControlGroup = new QGroupBox(QStringLiteral("Source & Status"), sceneSwitcherTab);
 	QHBoxLayout *const switcherControlLayout = new QHBoxLayout(switcherControlGroup);
-	switcherControlLayout->setContentsMargins(10, 8, 10, 8);
-	switcherControlLayout->setSpacing(8);
+	switcherControlLayout->setContentsMargins(c_groupHorizontalMargin, c_groupVerticalMargin,
+						  c_groupHorizontalMargin, c_groupVerticalMargin);
+	switcherControlLayout->setSpacing(c_groupSpacing);
 
 	m_sceneSwitcherEnabledButton = new QPushButton(QStringLiteral("Disabled"), switcherControlGroup);
 	m_sceneSwitcherEnabledButton->setCheckable(true);
-	m_sceneSwitcherEnabledButton->setIconSize(QSize(14, 14));
-	m_sceneSwitcherEnabledButton->setMinimumWidth(100);
+	m_sceneSwitcherEnabledButton->setIconSize(QSize(c_iconSize, c_iconSize));
+	m_sceneSwitcherEnabledButton->setMinimumWidth(c_toggleButtonMinWidth);
 	m_sceneSwitcherEnabledButton->setToolTip(QStringLiteral("Enable or disable automatic scene switching"));
 
 	QLabel *const sourceLabel = new QLabel(QStringLiteral("QuickIRL Source:"), switcherControlGroup);
 	m_sourceComboBox = new QComboBox(switcherControlGroup);
-	m_sourceComboBox->setIconSize(QSize(14, 14));
+	m_sourceComboBox->setIconSize(QSize(c_iconSize, c_iconSize));
 	m_sourceComboBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-	m_sourceComboBox->setMinimumWidth(160);
+	m_sourceComboBox->setMinimumWidth(c_sourceComboMinWidth);
 	m_sourceComboBox->setPlaceholderText(QStringLiteral("No QuickIRL sources found"));
 
 	m_currentBitrateLabel = new QLabel(QStringLiteral("—"), switcherControlGroup);
-	m_currentBitrateLabel->setMinimumWidth(78);
+	m_currentBitrateLabel->setMinimumWidth(c_bitrateLabelMinWidth);
 	m_currentBitrateLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
 	m_currentBitrateLabel->setToolTip(QStringLiteral("Current bitrate of the selected QuickIRL source"));
 
 	switcherControlLayout->addWidget(m_sceneSwitcherEnabledButton);
-	switcherControlLayout->addSpacing(4);
+	switcherControlLayout->addSpacing(c_smallSpacing);
 	switcherControlLayout->addWidget(sourceLabel);
 	switcherControlLayout->addWidget(m_sourceComboBox, 1);
 	switcherControlLayout->addWidget(m_currentBitrateLabel);
 
 	QGroupBox *const rangeGroup = new QGroupBox(QStringLiteral("Bitrate Ranges"), sceneSwitcherTab);
 	QVBoxLayout *const rangeGroupLayout = new QVBoxLayout(rangeGroup);
-	rangeGroupLayout->setContentsMargins(10, 10, 10, 10);
-	rangeGroupLayout->setSpacing(8);
+	rangeGroupLayout->setContentsMargins(c_tabLayoutMargin, c_tabLayoutMargin, c_tabLayoutMargin,
+					     c_tabLayoutMargin);
+	rangeGroupLayout->setSpacing(c_groupSpacing);
 
 	QHBoxLayout *const rangeToolbarLayout = new QHBoxLayout();
 	rangeToolbarLayout->setContentsMargins(0, 0, 0, 0);
-	rangeToolbarLayout->setSpacing(6);
+	rangeToolbarLayout->setSpacing(c_toolbarSpacing);
 
 	m_hintLabel = new QLabel(
 		QStringLiteral(
@@ -241,42 +248,39 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 		rangeGroup);
 	m_hintLabel->setWordWrap(true);
 
-	constexpr int kMinBitrateRange = 500;
-	constexpr int kMaxBitrateRange = 1000000;
-	constexpr int kDefaultMaxBitrate = 10000;
-	obs_data_set_default_int(settings, "sceneSwitcherMaxBitrate", kDefaultMaxBitrate);
+	obs_data_set_default_int(settings, "sceneSwitcherMaxBitrate", c_defaultMaxBitrate);
 	const int savedMaxBitrate = std::clamp(static_cast<int>(obs_data_get_int(settings, "sceneSwitcherMaxBitrate")),
-					       kMinBitrateRange, kMaxBitrateRange);
+					       c_minBitrateRange, c_maxBitrateRange);
 	m_sourcePartitionSelector->setMaxValue(savedMaxBitrate);
 
 	QLabel *const maxBitrateLabel = new QLabel(QStringLiteral("Max:"), rangeGroup);
 	m_maxBitrateSpinBox = new QSpinBox(rangeGroup);
-	m_maxBitrateSpinBox->setRange(kMinBitrateRange, kMaxBitrateRange);
-	m_maxBitrateSpinBox->setSingleStep(1000);
+	m_maxBitrateSpinBox->setRange(c_minBitrateRange, c_maxBitrateRange);
+	m_maxBitrateSpinBox->setSingleStep(c_maxBitrateStep);
 	m_maxBitrateSpinBox->setSuffix(QStringLiteral(" kbps"));
 	m_maxBitrateSpinBox->setKeyboardTracking(false);
 	m_maxBitrateSpinBox->setValue(savedMaxBitrate);
-	m_maxBitrateSpinBox->setMinimumWidth(115);
+	m_maxBitrateSpinBox->setMinimumWidth(c_maxBitrateSpinMinWidth);
 	m_maxBitrateSpinBox->setToolTip(QStringLiteral("Maximum bitrate for the scene switcher range"));
 
 	m_addSplitButton = new QToolButton(rangeGroup);
 	m_addSplitButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
 	m_addSplitButton->setAutoRaise(true);
-	m_addSplitButton->setIconSize(QSize(14, 14));
+	m_addSplitButton->setIconSize(QSize(c_iconSize, c_iconSize));
 	m_addSplitButton->setText(QStringLiteral("Add Split"));
 	m_addSplitButton->setToolTip(QStringLiteral("Split the selected bitrate partition in half"));
 
 	m_resetSplitsButton = new QToolButton(rangeGroup);
 	m_resetSplitsButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
 	m_resetSplitsButton->setAutoRaise(true);
-	m_resetSplitsButton->setIconSize(QSize(14, 14));
+	m_resetSplitsButton->setIconSize(QSize(c_iconSize, c_iconSize));
 	m_resetSplitsButton->setText(QStringLiteral("Reset"));
 	m_resetSplitsButton->setToolTip(QStringLiteral("Remove all split points"));
 
 	rangeToolbarLayout->addWidget(m_hintLabel, 1);
 	rangeToolbarLayout->addWidget(maxBitrateLabel);
 	rangeToolbarLayout->addWidget(m_maxBitrateSpinBox);
-	rangeToolbarLayout->addSpacing(4);
+	rangeToolbarLayout->addSpacing(c_smallSpacing);
 	rangeToolbarLayout->addWidget(m_addSplitButton);
 	rangeToolbarLayout->addWidget(m_resetSplitsButton);
 
@@ -284,11 +288,11 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	rangeGroupLayout->addWidget(m_sourcePartitionSelector);
 
 	QHBoxLayout *const partitionsHeaderLayout = new QHBoxLayout();
-	partitionsHeaderLayout->setContentsMargins(2, 2, 2, 0);
-	partitionsHeaderLayout->setSpacing(6);
+	partitionsHeaderLayout->setContentsMargins(c_headerMargin, c_headerMargin, c_headerMargin, 0);
+	partitionsHeaderLayout->setSpacing(c_toolbarSpacing);
 
 	m_partitionsIconLabel = new QLabel(sceneSwitcherTab);
-	m_partitionsIconLabel->setFixedSize(16, 16);
+	m_partitionsIconLabel->setFixedSize(c_headerIconBoxSize, c_headerIconBoxSize);
 	m_partitionsIconLabel->setAlignment(Qt::AlignCenter);
 
 	m_partitionsHeaderLabel = new QLabel(QStringLiteral("Partitions (1)"), sceneSwitcherTab);
@@ -311,14 +315,14 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 
 	refreshIcons();
 
-	setMinimumWidth(700);
-	setMinimumHeight(600);
+	setMinimumWidth(c_minWindowWidth);
+	setMinimumHeight(c_minWindowHeight);
 
 	m_sceneSwitcherSaveTimer->setSingleShot(true);
-	m_sceneSwitcherSaveTimer->setInterval(200);
+	m_sceneSwitcherSaveTimer->setInterval(c_sceneSwitcherSaveDebounceMs);
 	connect(m_sceneSwitcherSaveTimer, &QTimer::timeout, this, &PluginSettingsWindow::saveSceneSwitcherSettings);
 
-	m_sceneSwitcherTimer->setInterval(200);
+	m_sceneSwitcherTimer->setInterval(c_sceneSwitcherPollIntervalMs);
 	connect(m_sceneSwitcherTimer, &QTimer::timeout, this, &PluginSettingsWindow::evaluateSceneSwitcher);
 
 	connect(m_sceneSwitcherEnabledButton, &QPushButton::toggled, this,
@@ -348,7 +352,7 @@ PluginSettingsWindow::PluginSettingsWindow(QWidget *parent)
 	refreshQuickIrlSources();
 	onPartitionClicked(0);
 
-	m_sourcePartitionSelector->setMinimumWidth(500);
+	m_sourcePartitionSelector->setMinimumWidth(c_minSelectorWidth);
 	setLayout(m_mainLayout);
 
 	m_sourceEditSignalKey = obs_helpers::connectSourceEditSignals([this](const calldata_t *cd) {
@@ -541,8 +545,10 @@ void PluginSettingsWindow::updateSceneSwitcherToggleButton() const {
 
 void PluginSettingsWindow::refreshIcons() const {
 	if (m_tabs) {
-		m_tabs->setTabIcon(0, obs_helpers::getIconFromPath(QStringLiteral("settings/general.svg")));
-		m_tabs->setTabIcon(1, obs_helpers::getIconFromPath(QStringLiteral("sources/scene.svg")));
+		m_tabs->setTabIcon(c_generalTabIndex,
+				   obs_helpers::getIconFromPath(QStringLiteral("settings/general.svg")));
+		m_tabs->setTabIcon(c_sceneSwitcherTabIndex,
+				   obs_helpers::getIconFromPath(QStringLiteral("sources/scene.svg")));
 	}
 	updateSceneSwitcherToggleButton();
 	if (m_addSplitButton) {
@@ -552,20 +558,20 @@ void PluginSettingsWindow::refreshIcons() const {
 		m_resetSplitsButton->setIcon(obs_helpers::getIconFromPath(QStringLiteral("revert.svg")));
 	}
 	if (m_partitionsIconLabel) {
-		m_partitionsIconLabel->setPixmap(
-			obs_helpers::getIconFromPath(QStringLiteral("sources/scene.svg")).pixmap(14, 14));
+		m_partitionsIconLabel->setPixmap(obs_helpers::getIconFromPath(QStringLiteral("sources/scene.svg"))
+							 .pixmap(c_iconSize, c_iconSize));
 	}
 	if (m_hintLabel) {
 		QPalette hintPalette = palette();
 		QColor hintColor = hintPalette.color(QPalette::Text);
-		hintColor.setAlpha(165);
+		hintColor.setAlpha(c_hintTextAlpha);
 		hintPalette.setColor(QPalette::WindowText, hintColor);
 		m_hintLabel->setPalette(hintPalette);
 	}
 	if (m_currentBitrateLabel) {
 		QPalette bitratePalette = palette();
 		QColor mutedColor = bitratePalette.color(QPalette::Text);
-		mutedColor.setAlpha(175);
+		mutedColor.setAlpha(c_bitrateTextAlpha);
 		bitratePalette.setColor(QPalette::WindowText, mutedColor);
 		m_currentBitrateLabel->setPalette(bitratePalette);
 	}
@@ -634,7 +640,7 @@ void PluginSettingsWindow::evaluateSceneSwitcher() {
 		return;
 	}
 
-	const int bitrateKbps = static_cast<int>((*bitrateBps + 500ULL) / 1000ULL);
+	const int bitrateKbps = static_cast<int>((*bitrateBps + c_bpsToKbpsRounding) / c_bpsToKbpsDivisor);
 	if (visible && m_currentBitrateLabel) {
 		m_currentBitrateLabel->setText(QStringLiteral("%1 kbps").arg(bitrateKbps));
 	}

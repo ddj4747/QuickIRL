@@ -26,7 +26,7 @@ AppQrRow::AppQrRow(QWidget *parent) : QWidget(parent) {
 		cell->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
 		auto *cellLayout = new QVBoxLayout(cell);
 		cellLayout->setContentsMargins(0, 0, 0, 0);
-		cellLayout->setSpacing(6);
+		cellLayout->setSpacing(c_cellSpacing);
 
 		auto *title = new QLabel(QString::fromUtf8(titles[index]), cell);
 		title->setAlignment(Qt::AlignCenter);

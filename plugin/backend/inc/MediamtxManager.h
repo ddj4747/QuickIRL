@@ -75,6 +75,20 @@ private:
 	void flushPendingInputs();
 	void updateStatusTimerState();
 	void cleanupProcess();
+	static constexpr int c_inputStatusPollMs = 5000;
+	static constexpr int c_inputStatusTimeoutMs = 2000;
+	static constexpr qsizetype c_maxOutputBufferBytes = 64 * 1024;
+	static constexpr uint16_t c_rtspPort = 8554;
+	static constexpr uint16_t c_rtmpPort = 1935;
+	static constexpr uint16_t c_srtPort = 8890;
+	static constexpr uint16_t c_webRtcPort = 8889;
+	static constexpr uint16_t c_moqPort = 8892;
+	static constexpr uint16_t c_apiPort = 9997;
+	static constexpr int c_pathsListPageSize = 1000;
+	static constexpr int c_httpStatusClassDivisor = 100;
+	static constexpr int c_httpSuccessClass = 2;
+
+	static bool isHttpSuccess(const QVariant &status);
 	static QString pathName(const std::string &streamId, StreamProtocol protocol);
 	void pollInputAvailability();
 

@@ -36,7 +36,23 @@ public:
 	void stop();
 
 private:
+	static constexpr size_t c_maxLongPollWaiters = 16;
+	static constexpr int c_publicIpTimeoutMs = 5000;
+	static constexpr int c_publicIpRefreshIntervalMs = 5 * 60 * 1000;
+	static constexpr qint64 c_maxKeyFileBytes = 1024;
+	static constexpr size_t c_accessKeyWordCount = 8;
+	static constexpr size_t c_httpBaseThreads = 8;
+	static constexpr size_t c_httpMaxThreads = 32;
+	static constexpr int c_httpTimeoutSec = 5;
+	static constexpr size_t c_maxPayloadBytes = 64 * 1024;
+	static constexpr int c_maxLongPollWaitMs = 25000;
+	static constexpr int c_longPollSliceMs = 500;
+	static constexpr int c_httpStatusClassDivisor = 100;
+	static constexpr int c_httpSuccessClass = 2;
+
 	API_Endpoint() = default;
+	static void rejectFeedRequest(httplib::Response &res, const std::string &message);
+	static bool isHttpSuccess(const QVariant &status);
 	static bool readAccessKey(const QString &path, QString &key, QString &error);
 	static bool parseFeed(const httplib::Request &req, std::string &protocol, std::string &streamKey,
 			      std::string &error);

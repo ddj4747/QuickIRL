@@ -20,4 +20,8 @@ struct RelayConfig {
 	uint16_t mediaApiPort{9997};
 
 	static bool load(const QString &directory, RelayConfig &config, QString &error);
+
+private:
+	static constexpr qint64 c_maxConfigBytes = 64 * 1024;
+	static constexpr uint16_t c_maxPort = 65535;
 };

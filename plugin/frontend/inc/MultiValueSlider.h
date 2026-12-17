@@ -52,6 +52,9 @@ protected:
 	NO_DISCARD int handleAt(const QPointF &pos) const;
 	void updateHoveredHandle(const QPointF &pos);
 
+	static constexpr int c_defaultMinValue = 0;
+	static constexpr int c_defaultMaxValue = 100;
+
 	QStyleOptionSlider m_sliderDesign;
 	QList<int> m_values;
 	int m_activeValueIndex = -1;

@@ -25,19 +25,16 @@
 #include <chrono>
 #include <vector>
 
-namespace {
-
-constexpr size_t c_maxLongPollWaiters = 16;
-constexpr int c_publicIpTimeoutMs = 5000;
-
-void rejectFeedRequest(httplib::Response &res, const std::string &message) {
+void API_Endpoint::rejectFeedRequest(httplib::Response &res, const std::string &message) {
 	QJsonObject body;
 	body.insert(QStringLiteral("error"), QString::fromStdString(message));
 	res.set_content(QJsonDocument(body).toJson(QJsonDocument::Compact).toStdString(), "application/json");
-	res.status = 400;
+	res.status = httplib::StatusCode::BadRequest_400;
 }
 
-} // namespace
+bool API_Endpoint::isHttpSuccess(const QVariant &status) {
+	return status.isValid() && status.toInt() / c_httpStatusClassDivisor == c_httpSuccessClass;
+}
 
 bool API_Endpoint::readAccessKey(const QString &path, QString &key, QString &error) {
 	QFile file(path);
@@ -47,7 +44,7 @@ bool API_Endpoint::readAccessKey(const QString &path, QString &key, QString &err
 		return false;
 	}
 
-	if (file.size() > 1024) {
+	if (file.size() > c_maxKeyFileBytes) {
 		error = QStringLiteral("API key file is too large");
 		return false;
 	}
@@ -84,7 +81,7 @@ bool API_Endpoint::prepareAccessKey(const QString &configDirectory, const bool r
 		return false;
 	}
 
-	std::array<quint32, 8> randomWords;
+	std::array<quint32, c_accessKeyWordCount> randomWords;
 	QRandomGenerator::system()->fillRange(randomWords.data(), randomWords.size());
 
 	const QByteArray bytes(reinterpret_cast<const char *>(randomWords.data()), sizeof(randomWords));
@@ -187,9 +184,9 @@ bool API_Endpoint::start(const std::filesystem::path &configDirectory, const Rel
 		return false;
 	}
 
-	// Long-polling /feeds requests occupy workers while waiting for a state
-	// transition. Keep enough spare workers for POST/DELETE and shutdown paths.
-	m_server->new_task_queue = [] { return new httplib::ThreadPool(8, 32); };
+	m_server->new_task_queue = [] {
+		return new httplib::ThreadPool(c_httpBaseThreads, c_httpMaxThreads);
+	};
 	m_server->set_socket_options([](const socket_t sock) {
 		const int yes = 1;
 #ifdef _WIN32
@@ -199,9 +196,9 @@ bool API_Endpoint::start(const std::filesystem::path &configDirectory, const Rel
 #endif
 	});
 	m_server->set_tcp_nodelay(true);
-	m_server->set_read_timeout(5, 0);
-	m_server->set_write_timeout(5, 0);
-	m_server->set_payload_max_length(65536);
+	m_server->set_read_timeout(c_httpTimeoutSec, 0);
+	m_server->set_write_timeout(c_httpTimeoutSec, 0);
+	m_server->set_payload_max_length(c_maxPayloadBytes);
 	m_server->set_pre_routing_handler([this](const httplib::Request &req, httplib::Response &res) {
 		if (!authorize(req, res)) {
 			return httplib::Server::HandlerResponse::Handled;
@@ -247,7 +244,7 @@ bool API_Endpoint::start(const std::filesystem::path &configDirectory, const Rel
 	if (m_publicHost.empty() && !m_publicIpUrl.isEmpty()) {
 		m_publicIpNetwork = std::make_unique<QNetworkAccessManager>();
 		m_publicIpTimer = std::make_unique<QTimer>();
-		m_publicIpTimer->setInterval(5 * 60 * 1000);
+		m_publicIpTimer->setInterval(c_publicIpRefreshIntervalMs);
 		QObject::connect(m_publicIpTimer.get(), &QTimer::timeout, m_publicIpNetwork.get(),
 				 [this] { refreshPublicIp(); });
 		m_publicIpTimer->start();
@@ -276,8 +273,7 @@ void API_Endpoint::refreshPublicIp() {
 
 		const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
 		const QByteArray contents = reply->readAll().trimmed();
-		const bool ok = reply->error() == QNetworkReply::NoError && status.isValid() &&
-				status.toInt() / 100 == 2;
+		const bool ok = reply->error() == QNetworkReply::NoError && isHttpSuccess(status);
 		reply->deleteLater();
 
 		QHostAddress address;
@@ -458,7 +454,7 @@ void API_Endpoint::registerEndpoints() {
 		{
 			const std::lock_guard<std::mutex> lock(m_feedsMutex);
 			if (m_stopping) {
-				res.status = 503;
+				res.status = httplib::StatusCode::ServiceUnavailable_503;
 				return;
 			}
 
@@ -468,7 +464,7 @@ void API_Endpoint::registerEndpoints() {
 				if (!requestHost.isValid() || requestHost.host().isEmpty() ||
 				    !requestHost.userInfo().isEmpty() || !requestHost.path().isEmpty() ||
 				    requestHost.hasQuery() || requestHost.hasFragment()) {
-					res.status = 400;
+					res.status = httplib::StatusCode::BadRequest_400;
 					return;
 				}
 
@@ -476,17 +472,16 @@ void API_Endpoint::registerEndpoints() {
 			}
 
 			if (m_feeds.contains(streamKey)) {
-				res.status = 409;
+				res.status = httplib::StatusCode::Conflict_409;
 				return;
 			}
 
 			if (protocol == "SRTLA") {
-				// go-irl reserves three IDs per registration on the shared listener.
 				for (const auto &[key, feed] : m_feeds) {
 					if (feed.protocol == "SRTLA" &&
 					    (key == streamKey + "-client" || key == streamKey + "-stats" ||
 					     streamKey == key + "-client" || streamKey == key + "-stats")) {
-						res.status = 409;
+						res.status = httplib::StatusCode::Conflict_409;
 						return;
 					}
 				}
@@ -501,7 +496,7 @@ void API_Endpoint::registerEndpoints() {
 			if (!postToEventLoop(
 				    [this, protocol, streamKey, host] { startFeed(protocol, streamKey, host); })) {
 				m_feeds.erase(streamKey);
-				res.status = 503;
+				res.status = httplib::StatusCode::ServiceUnavailable_503;
 				return;
 			}
 		}
@@ -520,7 +515,7 @@ void API_Endpoint::registerEndpoints() {
 
 		res.set_content(QJsonDocument(response).toJson(QJsonDocument::Compact).toStdString(),
 				"application/json");
-		res.status = 202;
+		res.status = httplib::StatusCode::Accepted_202;
 	});
 
 	m_server->Get("/obs-control", [this](const httplib::Request &req, httplib::Response &res) {
@@ -538,7 +533,7 @@ void API_Endpoint::registerEndpoints() {
 			if (!requestHost.isValid() || requestHost.host().isEmpty() ||
 			    !requestHost.userInfo().isEmpty() || !requestHost.path().isEmpty() ||
 			    requestHost.hasQuery() || requestHost.hasFragment()) {
-				res.status = 400;
+				res.status = httplib::StatusCode::BadRequest_400;
 				return;
 			}
 
@@ -559,12 +554,12 @@ void API_Endpoint::registerEndpoints() {
 		response.insert(QStringLiteral("websocket"), websocket.toString(QUrl::FullyEncoded));
 		res.set_content(QJsonDocument(response).toJson(QJsonDocument::Compact).toStdString(),
 				"application/json");
-		res.status = 200;
+		res.status = httplib::StatusCode::OK_200;
 	});
 
 	m_server->Get("/status", [](const httplib::Request &, httplib::Response &res) {
 		res.set_content(R"({"status":"ok"})", "application/json");
-		res.status = 200;
+		res.status = httplib::StatusCode::OK_200;
 	});
 
 	m_server->Delete("/feeds", [this](const httplib::Request &req, httplib::Response &res) {
@@ -582,12 +577,12 @@ void API_Endpoint::registerEndpoints() {
 		const std::map<std::string, FeedInfo>::iterator feed = m_feeds.find(streamKey);
 
 		if (feed == m_feeds.end() || feed->second.protocol != protocol) {
-			res.status = 404;
+			res.status = httplib::StatusCode::NotFound_404;
 			return;
 		}
 
 		if (feed->second.status == "stopping") {
-			res.status = 202;
+			res.status = httplib::StatusCode::Accepted_202;
 			return;
 		}
 
@@ -596,17 +591,16 @@ void API_Endpoint::registerEndpoints() {
 
 		if (!postToEventLoop([this, streamKey] { stopFeed(streamKey); })) {
 			feed->second.status = previousStatus;
-			res.status = 503;
+			res.status = httplib::StatusCode::ServiceUnavailable_503;
 			return;
 		}
 
 		feed->second.available = false;
 		m_feedsCondition.notify_all();
-		res.status = 202;
+		res.status = httplib::StatusCode::Accepted_202;
 	});
 
 	m_server->Get("/feeds", [this](const httplib::Request &req, httplib::Response &res) {
-		constexpr int c_maxWaitMs = 25000;
 		int waitMs = 0;
 		if (req.has_param("waitMs")) {
 			const std::string rawWait = req.get_param_value("waitMs");
@@ -614,7 +608,7 @@ void API_Endpoint::registerEndpoints() {
 			const auto [ptr, ec] =
 				std::from_chars(rawWait.data(), rawWait.data() + rawWait.size(), parsedWait);
 			if (ec == std::errc{} && ptr == rawWait.data() + rawWait.size()) {
-				waitMs = std::clamp(parsedWait, 0, c_maxWaitMs);
+				waitMs = std::clamp(parsedWait, 0, c_maxLongPollWaitMs);
 			}
 		}
 
@@ -653,7 +647,8 @@ void API_Endpoint::registerEndpoints() {
 						break;
 					}
 
-					const auto sliceEnd = std::min(deadline, now + std::chrono::milliseconds(500));
+					const auto sliceEnd =
+						std::min(deadline, now + std::chrono::milliseconds(c_longPollSliceMs));
 					if (m_feedsCondition.wait_until(lock, sliceEnd, predicate)) {
 						break;
 					}
@@ -688,7 +683,7 @@ void API_Endpoint::registerEndpoints() {
 		}
 
 		res.set_content(QJsonDocument(feeds).toJson(QJsonDocument::Compact).toStdString(), "application/json");
-		res.status = 200;
+		res.status = httplib::StatusCode::OK_200;
 	});
 }
 
@@ -702,7 +697,7 @@ bool API_Endpoint::authorizeKey(const httplib::Request &req, httplib::Response &
 
 	if (!readAccessKey(path, key, error)) {
 		spdlog::error("Failed to read relay API key: {}", error.toStdString());
-		res.status = 503;
+		res.status = httplib::StatusCode::ServiceUnavailable_503;
 		return false;
 	}
 
@@ -711,7 +706,7 @@ bool API_Endpoint::authorizeKey(const httplib::Request &req, httplib::Response &
 
 	if (supplied.size() != static_cast<size_t>(expected.size()) ||
 	    CRYPTO_memcmp(supplied.data(), expected.constData(), supplied.size()) != 0) {
-		res.status = 401;
+		res.status = httplib::StatusCode::Unauthorized_401;
 		return false;
 	}
 
@@ -746,8 +741,6 @@ void API_Endpoint::stop() {
 
 	m_contexts.clear();
 	m_publicIpTimer.reset();
-	// The network manager owns the reply. abort() would synchronously run
-	// the finished callback, which also clears m_publicIpReply.
 	m_publicIpNetwork.reset();
 	m_publicIpReply.clear();
 	m_mediaManager.reset();

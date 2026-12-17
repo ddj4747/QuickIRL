@@ -24,10 +24,9 @@
 #include <unistd.h>
 #endif
 
-static constexpr int c_inputStatusPollMs = 1000;
-static constexpr int c_inputStatusTimeoutMs = 2000;
-static constexpr int c_apiRequestTimeoutMs = 5000;
-static constexpr qsizetype c_maxOutputBufferBytes = 64 * 1024;
+bool MediamtxManager::isHttpSuccess(const QVariant &status) {
+	return status.isValid() && status.toInt() / c_httpStatusClassDivisor == c_httpSuccessClass;
+}
 
 MediamtxManager::MediamtxManager(const QString &executablePath, const QString &configPath, const RelayConfig &config)
 	: m_executablePath(executablePath),
@@ -386,7 +385,7 @@ void MediamtxManager::addInputWhenReady(const std::string &streamId, const Strea
 		const bool stillWanted = m_inFlightAdds.erase(streamId) > 0;
 		const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
 
-		if (reply->error() != QNetworkReply::NoError || !status.isValid() || status.toInt() / 100 != 2) {
+		if (reply->error() != QNetworkReply::NoError || !isHttpSuccess(status)) {
 			const QString error = reply->error() != QNetworkReply::NoError
 						      ? reply->errorString()
 						      : QStringLiteral("HTTP %1").arg(status.toInt());
@@ -447,7 +446,7 @@ void MediamtxManager::removeInput(const std::string &name, const StreamProtocol 
 
 		const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
 
-		if (reply->error() != QNetworkReply::NoError || !status.isValid() || status.toInt() / 100 != 2) {
+		if (reply->error() != QNetworkReply::NoError || !isHttpSuccess(status)) {
 			const QString error = reply->error() != QNetworkReply::NoError
 						      ? reply->errorString()
 						      : QStringLiteral("HTTP %1").arg(status.toInt());
@@ -477,8 +476,9 @@ void MediamtxManager::pollInputAvailability() {
 	m_statusPollPending = true;
 	m_statusPollDirty = false;
 	const uint64_t generation = m_statusPollGeneration;
-	QNetworkRequest request(
-		QUrl(QString("http://127.0.0.1:%1/v3/paths/list?itemsPerPage=1000").arg(m_config.mediaApiPort)));
+	QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:%1/v3/paths/list?itemsPerPage=%2")
+					     .arg(m_config.mediaApiPort)
+					     .arg(c_pathsListPageSize)));
 	request.setTransferTimeout(c_inputStatusTimeoutMs);
 	QNetworkReply *const reply = m_networkAccessManager->get(request);
 
@@ -493,7 +493,7 @@ void MediamtxManager::pollInputAvailability() {
 		m_statusPollDirty = false;
 
 		const QVariant status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
-		if (reply->error() != QNetworkReply::NoError || !status.isValid() || status.toInt() / 100 != 2 ||
+		if (reply->error() != QNetworkReply::NoError || !isHttpSuccess(status) ||
 		    generation != m_statusPollGeneration) {
 			reply->deleteLater();
 			if (recheck) {

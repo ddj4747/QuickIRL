@@ -22,41 +22,28 @@
 #include <mutex>
 #include <thread>
 
-namespace {
-enum class RelayMethod { Get, Post, Delete };
-
-struct RelayResponse {
-	int status{0};
-	std::string body;
-	std::string error;
-};
-
-constexpr int c_longPollWaitMs = 25000;
-constexpr std::chrono::milliseconds c_fallbackPollInterval(250);
-constexpr std::chrono::milliseconds c_errorBackoffMin(250);
-constexpr std::chrono::milliseconds c_errorBackoffMax(10000);
-constexpr std::chrono::milliseconds c_fastResponseThreshold(200);
-
-std::string relayOrigin(const QUrl &url) {
+std::string RelayConnectionHandler::relayOrigin(const QUrl &url) {
 	return url.adjusted(QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment | QUrl::RemoveUserInfo)
 		.toString()
 		.toStdString();
 }
 
-void configureRelayClient(httplib::Client &client, const std::chrono::seconds readTimeout) {
+void RelayConnectionHandler::configureRelayClient(httplib::Client &client, const std::chrono::seconds readTimeout) {
 	client.enable_server_certificate_verification(false);
 	client.enable_server_hostname_verification(false);
 	client.set_tcp_nodelay(true);
-	client.set_connection_timeout(std::chrono::seconds(10));
+	client.set_connection_timeout(c_requestTimeout);
 	client.set_read_timeout(readTimeout);
-	client.set_write_timeout(std::chrono::seconds(10));
+	client.set_write_timeout(c_requestTimeout);
 }
 
 // OBS ships Qt without TLS backends, so QNetworkAccessManager cannot do HTTPS there.
-RelayResponse sendRelayRequest(const QUrl &url, const QByteArray &apiKey, const RelayMethod method,
-			       const QByteArray &body) {
+RelayConnectionHandler::RelayResponse RelayConnectionHandler::sendRelayRequest(const QUrl &url,
+									       const QByteArray &apiKey,
+									       const RelayMethod method,
+									       const QByteArray &body) {
 	httplib::Client client(relayOrigin(url));
-	configureRelayClient(client, std::chrono::seconds(10));
+	configureRelayClient(client, c_requestTimeout);
 
 	const httplib::Headers headers{{"Authorization", apiKey.toStdString()}};
 	const std::string path = url.path(QUrl::FullyEncoded).toStdString();
@@ -82,8 +69,8 @@ RelayResponse sendRelayRequest(const QUrl &url, const QByteArray &apiKey, const 
 	return {result->status, result->body, {}};
 }
 
-void runRelayRequest(const QUrl &url, const QByteArray &apiKey, const RelayMethod method, const QByteArray &body,
-		     std::function<void(const RelayResponse &)> done = {}) {
+void RelayConnectionHandler::runRelayRequest(const QUrl &url, const QByteArray &apiKey, const RelayMethod method,
+					     const QByteArray &body, std::function<void(const RelayResponse &)> done) {
 	QThreadPool::globalInstance()->start([url, apiKey, method, body, done]() {
 		const RelayResponse response = sendRelayRequest(url, apiKey, method, body);
 
@@ -94,7 +81,6 @@ void runRelayRequest(const QUrl &url, const QByteArray &apiKey, const RelayMetho
 		}
 	});
 }
-} // namespace
 
 struct RelayConnectionHandler::AvailabilityWatcher {
 	httplib::Client client;
@@ -104,7 +90,7 @@ struct RelayConnectionHandler::AvailabilityWatcher {
 	std::jthread thread;
 
 	explicit AvailabilityWatcher(const QUrl &feedUrl) : client(relayOrigin(feedUrl)) {
-		configureRelayClient(client, std::chrono::seconds(30));
+		configureRelayClient(client, c_longPollReadTimeout);
 		client.set_keep_alive(true);
 	}
 
@@ -225,7 +211,7 @@ void RelayConnectionHandler::sendStartRequest() {
 		feedUrl, apiKey, RelayMethod::Post, requestBody,
 		[self, generation, feedUrl, apiKey, requestBody, streamId](const RelayResponse &response) {
 			if (!self || !self->m_running || self->m_generation != generation) {
-				if (response.status == 202) {
+				if (response.status == httplib::StatusCode::Accepted_202) {
 					runRelayRequest(feedUrl, apiKey, RelayMethod::Delete, requestBody);
 				}
 
@@ -234,9 +220,10 @@ void RelayConnectionHandler::sendStartRequest() {
 
 			self->m_startPending = false;
 
-			if (response.status != 202) {
-				if (response.status == 409 && self->m_startAttempts < 20) {
-					QTimer::singleShot(std::chrono::milliseconds(500), self, [self, generation]() {
+			if (response.status != httplib::StatusCode::Accepted_202) {
+				if (response.status == httplib::StatusCode::Conflict_409 &&
+				    self->m_startAttempts < c_maxStartAttempts) {
+					QTimer::singleShot(c_startRetryDelay, self, [self, generation]() {
 						if (self && self->m_running && self->m_generation == generation) {
 							self->sendStartRequest();
 						}
@@ -245,7 +232,7 @@ void RelayConnectionHandler::sendStartRequest() {
 					return;
 				}
 
-				if (response.status == 401) {
+				if (response.status == httplib::StatusCode::Unauthorized_401) {
 					emit self->streamError(
 						QString::fromStdString(streamId),
 						QStringLiteral(
@@ -283,7 +270,7 @@ void RelayConnectionHandler::sendStartRequest() {
 			const int readPort = result.value(QStringLiteral("readPort")).toInt();
 			const QString readStreamId = result.value(QStringLiteral("readStreamId")).toString();
 
-			if (readPort > 0 && readPort <= 65535 && !readStreamId.isEmpty()) {
+			if (readPort > 0 && readPort <= c_maxPort && !readStreamId.isEmpty()) {
 				self->m_readSource = SrtReadSource{feedUrl.host().toStdString(),
 								   static_cast<uint16_t>(readPort),
 								   readStreamId.toStdString()};
@@ -354,19 +341,19 @@ void RelayConnectionHandler::startAvailabilityWatcher() {
 				break;
 			}
 
-			if (!result || result->status != 200) {
+			if (!result || result->status != httplib::StatusCode::OK_200) {
 				++consecutiveErrors;
 				if (consecutiveErrors == 1) {
 					obs_log(LOG_WARNING, "Relay availability poll failed (status=%d, err=%s)",
 						result ? result->status : 0,
 						result ? "http" : httplib::to_string(result.error()).c_str());
 				}
-				if (result && result->status == 401) {
+				if (result && result->status == httplib::StatusCode::Unauthorized_401) {
 					reportError(QStringLiteral(
 						"The relay rejected the API key. Check the key in the plugin connection settings."));
 					break;
 				}
-				if (knownAvailable && consecutiveErrors >= 3) {
+				if (knownAvailable && consecutiveErrors >= c_maxConsecutivePollErrors) {
 					knownAvailable = false;
 					QMetaObject::invokeMethod(
 						QCoreApplication::instance(),
@@ -417,7 +404,6 @@ void RelayConnectionHandler::startAvailabilityWatcher() {
 					},
 					Qt::QueuedConnection);
 			} else if (elapsed < c_fastResponseThreshold) {
-				// Older relays ignore waitMs and answer immediately; space retries to avoid spinning.
 				watcher->waitBeforeNextRequest(c_fallbackPollInterval);
 			}
 		}

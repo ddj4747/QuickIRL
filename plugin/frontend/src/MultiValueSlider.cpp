@@ -6,7 +6,7 @@
 #include <algorithm>
 
 MultiValueSlider::MultiValueSlider(QWidget *parent) : QSlider(Qt::Horizontal, parent) {
-	setRange(0, 100);
+	setRange(c_defaultMinValue, c_defaultMaxValue);
 	setMouseTracking(true);
 }
 

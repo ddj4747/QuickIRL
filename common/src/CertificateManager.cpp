@@ -1,7 +1,7 @@
 #include <CertificateManager.h>
+#include <Logger.h>
 
 #include <cerrno>
-#include <cstdio>
 
 #include <openssl/bn.h>
 #include <openssl/err.h>
@@ -32,7 +32,7 @@ std::string CertificateManager::openSSLError() {
 		return "unknown OpenSSL error";
 	}
 
-	char buffer[256];
+	char buffer[OPENSSL_ERROR_BUFFER_SIZE];
 	ERR_error_string_n(error, buffer, sizeof(buffer));
 	return buffer;
 }
@@ -56,7 +56,7 @@ bool CertificateManager::writeBioToFile(BIO *bio, const std::filesystem::path &p
 	char *data = nullptr;
 	const long size = BIO_get_mem_data(bio, &data);
 	if (size < 0 || (size > 0 && !data)) {
-		std::fprintf(stderr, "CertificateManager: failed to read PEM buffer (%s)\n", openSSLError().c_str());
+		Logger::error("CertificateManager: failed to read PEM buffer ({})", openSSLError());
 		return false;
 	}
 
@@ -65,17 +65,16 @@ bool CertificateManager::writeBioToFile(BIO *bio, const std::filesystem::path &p
 		std::filesystem::create_directories(path.parent_path(), error);
 	}
 	if (error) {
-		std::fprintf(stderr, "CertificateManager: failed to create directory for '%s' (%s)\n",
-			     displayPath(path).c_str(), error.message().c_str());
+		Logger::error("CertificateManager: failed to create directory for '{}' ({})", displayPath(path),
+			      error.message());
 		return false;
 	}
 
 #ifndef _WIN32
-	const mode_t mode = privateKey ? 0600 : 0644;
+	const mode_t mode = static_cast<mode_t>(privateKey ? PRIVATE_KEY_FILE_MODE : CERTIFICATE_FILE_MODE);
 	const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, mode);
 	if (fd < 0) {
-		std::fprintf(stderr, "CertificateManager: failed to open '%s' for writing\n",
-			     displayPath(path).c_str());
+		Logger::error("CertificateManager: failed to open '{}' for writing", displayPath(path));
 		return false;
 	}
 
@@ -107,8 +106,7 @@ bool CertificateManager::writeBioToFile(BIO *bio, const std::filesystem::path &p
 	(void)privateKey;
 	std::ofstream file(path, std::ios::binary | std::ios::trunc);
 	if (!file) {
-		std::fprintf(stderr, "CertificateManager: failed to open '%s' for writing\n",
-			     displayPath(path).c_str());
+		Logger::error("CertificateManager: failed to open '{}' for writing", displayPath(path));
 		return false;
 	}
 
@@ -116,7 +114,7 @@ bool CertificateManager::writeBioToFile(BIO *bio, const std::filesystem::path &p
 	file.flush();
 	file.close();
 	if (!file) {
-		std::fprintf(stderr, "CertificateManager: failed to write '%s'\n", displayPath(path).c_str());
+		Logger::error("CertificateManager: failed to write '{}'", displayPath(path));
 		return false;
 	}
 
@@ -218,7 +216,7 @@ std::string CertificateManager::toHex(const unsigned char *data, const unsigned 
 	std::ostringstream stream;
 	stream << std::hex << std::setfill('0');
 	for (unsigned int i = 0; i < length; ++i) {
-		stream << std::setw(2) << static_cast<int>(data[i]);
+		stream << std::setw(HEX_BYTE_WIDTH) << static_cast<int>(data[i]);
 	}
 	return stream.str();
 }
@@ -227,7 +225,7 @@ bool CertificateManager::generateCertificateLocked(const std::filesystem::path &
 						   const std::filesystem::path &certificatePath) {
 	const EvpPkeyPtr privateKey(EVP_EC_gen("P-256"), EVP_PKEY_free);
 	if (!privateKey) {
-		std::fprintf(stderr, "CertificateManager: failed to generate EC key (%s)\n", openSSLError().c_str());
+		Logger::error("CertificateManager: failed to generate EC key ({})", openSSLError());
 		return false;
 	}
 
@@ -238,12 +236,12 @@ bool CertificateManager::generateCertificateLocked(const std::filesystem::path &
 	    !X509_gmtime_adj(X509_getm_notAfter(certificate.get()), CERTIFICATE_LIFETIME_SECONDS) ||
 	    X509_set_pubkey(certificate.get(), privateKey.get()) != 1 || !setSubjectAndIssuer(certificate.get()) ||
 	    !addExtensions(certificate.get())) {
-		std::fprintf(stderr, "CertificateManager: failed to build certificate (%s)\n", openSSLError().c_str());
+		Logger::error("CertificateManager: failed to build certificate ({})", openSSLError());
 		return false;
 	}
 
 	if (X509_sign(certificate.get(), privateKey.get(), EVP_sha256()) <= 0) {
-		std::fprintf(stderr, "CertificateManager: failed to sign certificate (%s)\n", openSSLError().c_str());
+		Logger::error("CertificateManager: failed to sign certificate ({})", openSSLError());
 		return false;
 	}
 
@@ -252,11 +250,11 @@ bool CertificateManager::generateCertificateLocked(const std::filesystem::path &
 	if (!keyBio || !certificateBio ||
 	    PEM_write_bio_PrivateKey(keyBio.get(), privateKey.get(), nullptr, nullptr, 0, nullptr, nullptr) != 1 ||
 	    PEM_write_bio_X509(certificateBio.get(), certificate.get()) != 1) {
-		std::fprintf(stderr, "CertificateManager: failed to encode PEM (%s)\n", openSSLError().c_str());
+		Logger::error("CertificateManager: failed to encode PEM ({})", openSSLError());
 		return false;
 	}
 
-	unsigned char random[16];
+	unsigned char random[TEMP_SUFFIX_RANDOM_BYTES];
 	if (RAND_bytes(random, sizeof(random)) != 1) {
 		ERR_clear_error();
 		return false;
@@ -272,7 +270,6 @@ bool CertificateManager::generateCertificateLocked(const std::filesystem::path &
 			     writeBioToFile(certificateBio.get(), temporaryCertificate);
 	bool replaced = false;
 
-	// If only the key is replaced, the pair no longer matches and ensureValidCertificate() regenerates it.
 	if (written) {
 #ifdef _WIN32
 		constexpr DWORD flags = MOVEFILE_REPLACE_EXISTING;
